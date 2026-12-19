@@ -1,0 +1,179 @@
+//! Light/dark/system themes with a choice of accent colours, including the Windows one.
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Theme};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    Light,
+    Dark,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Accent {
+    Windows,
+    Custom([u8; 3]),
+}
+
+pub const ACCENTS: [(&str, [u8; 3]); 8] = [
+    ("Blue", [41, 98, 255]),
+    ("Teal", [0, 150, 136]),
+    ("Green", [56, 142, 60]),
+    ("Gold", [200, 138, 4]),
+    ("Orange", [230, 92, 0]),
+    ("Red", [211, 47, 47]),
+    ("Pink", [216, 27, 96]),
+    ("Purple", [126, 87, 194]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub dark: bool,
+    pub bg: Color32,
+    pub panel: Color32,
+    pub raised: Color32,
+    pub border: Color32,
+    pub grid: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub on_accent: Color32,
+}
+
+#[cfg(windows)]
+fn reg_u32(path: &str, name: &str) -> Option<u32> {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(path).ok()?.get_value(name).ok()
+}
+
+/// The accent colour picked in Windows 10/11 settings.
+pub fn windows_accent() -> Option<[u8; 3]> {
+    #[cfg(windows)]
+    {
+        let v = reg_u32(r"Software\Microsoft\Windows\DWM", "AccentColor")?;
+        Some([v as u8, (v >> 8) as u8, (v >> 16) as u8])
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+pub fn system_dark(ctx: &egui::Context) -> bool {
+    #[cfg(windows)]
+    if let Some(v) = reg_u32(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") {
+        return v == 0;
+    }
+    ctx.system_theme() != Some(Theme::Light)
+}
+
+fn luma(c: [f32; 3]) -> f32 {
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+/// Keep an accent readable on the current background.
+fn readable(a: [u8; 3], dark: bool) -> Color32 {
+    let mut c = a.map(f32::from);
+    for _ in 0..20 {
+        let l = luma(c);
+        if dark && l < 95.0 {
+            c = c.map(|x| x + (255.0 - x) * 0.1);
+        } else if !dark && l > 150.0 {
+            c = c.map(|x| x * 0.92);
+        } else {
+            break;
+        }
+    }
+    Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8)
+}
+
+impl Palette {
+    pub fn new(dark: bool, accent: [u8; 3]) -> Self {
+        let g = Color32::from_rgb;
+        let accent = readable(accent, dark);
+        let on_accent = if luma([accent.r(), accent.g(), accent.b()].map(f32::from)) > 150.0 { Color32::BLACK } else { Color32::WHITE };
+        if dark {
+            Self { dark, bg: g(15, 17, 22), panel: g(22, 25, 32), raised: g(36, 40, 50), border: g(44, 48, 59), grid: g(27, 30, 38), text: g(220, 223, 230), muted: g(137, 143, 157), accent, on_accent }
+        } else {
+            Self { dark, bg: g(255, 255, 255), panel: g(246, 247, 250), raised: g(230, 233, 240), border: g(216, 220, 229), grid: g(240, 242, 246), text: g(24, 28, 38), muted: g(98, 105, 120), accent, on_accent }
+        }
+    }
+
+    pub fn apply(&self, ctx: &egui::Context) {
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        ctx.set_theme(theme);
+        let mut v = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        v.override_text_color = None;
+        v.panel_fill = self.panel;
+        v.window_fill = self.panel;
+        v.extreme_bg_color = self.bg;
+        v.faint_bg_color = self.raised;
+        v.window_stroke = Stroke::new(1.0_f32, self.border);
+        v.window_corner_radius = CornerRadius::same(8);
+        v.menu_corner_radius = CornerRadius::same(8);
+        v.selection.bg_fill = self.accent;
+        v.selection.stroke = Stroke::new(1.0_f32, self.on_accent);
+        v.hyperlink_color = self.accent;
+        v.slider_trailing_fill = true;
+        let r = CornerRadius::same(5);
+        let w = &mut v.widgets;
+        for (s, fill, line, text) in [
+            (&mut w.noninteractive, self.panel, self.border, self.text),
+            (&mut w.inactive, self.raised, self.border, self.text),
+            (&mut w.hovered, self.raised, self.accent, self.text),
+            (&mut w.active, self.raised, self.accent, self.text),
+            (&mut w.open, self.raised, self.accent, self.text),
+        ] {
+            s.bg_fill = fill;
+            s.weak_bg_fill = fill;
+            s.bg_stroke = Stroke::new(1.0_f32, line);
+            s.fg_stroke = Stroke::new(1.0_f32, text);
+            s.corner_radius = r;
+            s.expansion = 0.0;
+        }
+        w.inactive.bg_stroke = Stroke::NONE;
+        // Checkboxes and slider tracks need to stand out from the panel.
+        w.inactive.bg_fill = if self.dark { Color32::from_rgb(62, 68, 84) } else { Color32::from_rgb(200, 206, 218) };
+        ctx.set_visuals_of(theme, v);
+        ctx.style_mut_of(theme, |s| {
+            s.spacing.item_spacing = egui::vec2(6.0, 5.0);
+            s.spacing.button_padding = egui::vec2(8.0, 4.0);
+            s.spacing.interact_size.y = 24.0;
+            s.interaction.selectable_labels = false;
+            s.interaction.tooltip_delay = 0.35;
+            for (k, size) in [(egui::TextStyle::Body, 13.5), (egui::TextStyle::Button, 13.5), (egui::TextStyle::Small, 11.5), (egui::TextStyle::Heading, 17.0)] {
+                s.text_styles.insert(k, egui::FontId::proportional(size));
+            }
+        });
+        let win = if self.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light };
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(win));
+    }
+}
+
+/// Use the Windows interface font when it is there, plus an icon font.
+pub fn fonts(ctx: &egui::Context) {
+    let mut f = FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut f, egui_phosphor::Variant::Regular);
+    #[cfg(windows)]
+    for (name, file, at) in [("segoe", "segoeui.ttf", 0), ("segoe-symbols", "seguisym.ttf", usize::MAX)] {
+        let dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        if let Ok(b) = std::fs::read(format!(r"{dir}\Fonts\{file}")) {
+            f.font_data.insert(name.into(), FontData::from_owned(b).into());
+            let list = f.families.get_mut(&FontFamily::Proportional).unwrap();
+            list.insert(at.min(list.len()), name.into());
+        }
+    }
+    ctx.set_fonts(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accents_stay_readable() {
+        for a in ACCENTS.iter().map(|a| a.1).chain([[0, 0, 0], [255, 255, 255], [0, 0, 128]]) {
+            for dark in [true, false] {
+                let c = readable(a, dark);
+                let l = luma([c.r(), c.g(), c.b()].map(f32::from));
+                assert!(if dark { l > 90.0 } else { l < 155.0 }, "{a:?} {dark} {l}");
+            }
+        }
+    }
+}
