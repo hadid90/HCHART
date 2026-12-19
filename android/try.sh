@@ -73,11 +73,11 @@ shot 6-market
 adb shell input swipe 500 1900 500 500 300
 sleep 2
 tap 940 2206 2      # settings
-tap 161 1555 4      # export
+tap 161 1597 4      # export
 shot 7-export
 tap_text SAVE
 shot 8-exported
-tap 401 1555 4      # import
+tap 401 1597 4      # import
 tap_text HChart-settings.json
 shot 9-import
 adb shell input keyevent KEYCODE_BACK
