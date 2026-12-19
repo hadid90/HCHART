@@ -125,6 +125,70 @@ pub fn merge_tail(hist: &mut Vec<Candle>, tail: &[Candle]) {
 
 pub const BTC_DOM: &str = "BTC.D";
 pub const FED: &str = "FEDFUNDS";
+pub const TOTAL3: &str = "TOTAL3";
+pub const TOTAL3_NAME: &str = "Crypto Total Market Cap Excluding BTC and ETH, $";
+/// Gold per gram, followed by a currency: XAUG-USD.
+pub const GRAM: &str = "XAUG-";
+pub const GRAMS_PER_OUNCE: f64 = 31.1034768;
+
+/// The gold symbol and, unless it is in dollars, the exchange rate behind a per-gram symbol.
+pub fn gram_of(symbol: &str) -> Option<(&'static str, Option<String>)> {
+    let c = symbol.strip_prefix(GRAM)?;
+    Some(("GC=F", (c != "USD").then(|| format!("{c}=X"))))
+}
+
+/// A symbol as traders write it: GOLD for GC=F, USDTRY for TRY=X.
+pub fn ticker(symbol: &str) -> String {
+    let named = [("GC=F", "GOLD"), ("SI=F", "SILVER"), ("CL=F", "USOIL"), ("BZ=F", "UKOIL"), ("DX-Y.NYB", "DXY"), ("^GSPC", "SPX"), ("^NDX", "NDX"), ("^IXIC", "IXIC"), ("^DJI", "DJI"), ("^VIX", "VIX")];
+    if let Some(n) = named.iter().find(|n| n.0 == symbol) {
+        return n.1.into();
+    }
+    if let Some(c) = symbol.strip_prefix(GRAM) {
+        return format!("GOLDG{c}");
+    }
+    if let Some(fx) = symbol.strip_suffix("=X") {
+        return if fx.len() == 3 { format!("USD{fx}") } else { fx.into() };
+    }
+    match symbol.rsplit_once('-') {
+        Some((coin, money)) if money.len() == 3 => {
+            // Yahoo adds a number to some coins: SUI20947-USD.
+            let bare = coin.trim_end_matches(|c: char| c.is_ascii_digit());
+            let coin = if bare.is_empty() || coin.len() - bare.len() < 3 { coin } else { bare };
+            format!("{coin}{money}")
+        }
+        _ => symbol.into(),
+    }
+}
+
+/// Markets that never close, so every new bar can start from a live price.
+pub fn always_open(symbol: &str) -> bool {
+    symbol == BTC_DOM || symbol == TOTAL3 || (symbol.contains('-') && !symbol.starts_with(GRAM))
+}
+
+/// Put a live price into the newest bar, or start the next bar. Returns false when it does not fit.
+pub fn live_bar(bars: &mut Vec<Candle>, tf: Tf, open_always: bool, t: i64, price: f64, lo: f64, hi: f64) -> bool {
+    let Some(l) = bars.last_mut() else { return false };
+    if t < l.t || price <= 0.0 {
+        return false;
+    }
+    let next = if tf == Tf::Mo1 { tf.bucket(t).max(l.t) } else { l.t + (t - l.t).div_euclid(tf.secs()) * tf.secs() };
+    if next == l.t {
+        l.h = l.h.max(hi);
+        l.l = l.l.min(lo);
+        l.c = price;
+        return true;
+    }
+    if !tf.intraday() && !open_always {
+        // Trading days start at different times, so a new day comes from the source.
+        return false;
+    }
+    if (next - l.t) / tf.secs() > 3 && open_always {
+        return false; // a gap that has to be loaded first
+    }
+    // After a pause, the first price may be far from the last close, so the bar starts fresh.
+    bars.push(Candle { t: next, o: price, h: hi.max(price), l: lo.min(price), c: price, v: 0.0 });
+    true
+}
 
 pub fn decimals(symbol: &str, p: f64) -> usize {
     if symbol == FED || symbol == BTC_DOM {
@@ -148,6 +212,9 @@ pub fn fmt_price(symbol: &str, p: f64) -> String {
 
 /// Write `p` with the decimals that suit a price of size `like`, e.g. for price differences.
 pub fn fmt_like(symbol: &str, p: f64, like: f64) -> String {
+    if symbol == TOTAL3 {
+        return fmt_vol(p);
+    }
     let d = decimals(symbol, like);
     let s = format!("{:.*}", d, p.abs());
     let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
@@ -164,7 +231,9 @@ pub fn fmt_like(symbol: &str, p: f64, like: f64) -> String {
 
 pub fn fmt_vol(v: f64) -> String {
     let a = v.abs();
-    if a >= 1e9 {
+    if a >= 1e12 {
+        format!("{:.3}T", v / 1e12)
+    } else if a >= 1e9 {
         format!("{:.2}B", v / 1e9)
     } else if a >= 1e6 {
         format!("{:.2}M", v / 1e6)
@@ -220,7 +289,34 @@ mod tests {
     }
 
     #[test]
+    fn live_prices_extend_the_chart() {
+        let mut h = vec![c(0, 5.0), c(60, 5.0)];
+        assert!(live_bar(&mut h, Tf::M1, true, 100, 7.0, 3.0, 8.0));
+        assert_eq!((h[1].h, h[1].l, h[1].c), (8.0, 3.0, 7.0));
+        assert!(live_bar(&mut h, Tf::M1, true, 125, 9.0, 9.0, 9.0));
+        assert_eq!((h.len(), h[2].t, h[2].o), (3, 120, 9.0));
+        assert!(!live_bar(&mut h, Tf::M1, true, 60, 1.0, 1.0, 1.0), "old prices are ignored");
+        assert!(!live_bar(&mut h, Tf::M1, true, 9000, 1.0, 1.0, 1.0), "gaps are loaded");
+        // Hourly stock bars start at half past.
+        let mut s = vec![c(1800, 5.0)];
+        assert!(live_bar(&mut s, Tf::H1, false, 1800 + 3700, 6.0, 6.0, 6.0));
+        assert_eq!(s[1].t, 5400);
+        let mut d = vec![c(0, 5.0)];
+        assert!(live_bar(&mut d, Tf::D1, false, 80000, 6.0, 6.0, 6.0) && !live_bar(&mut d, Tf::D1, false, 90000, 6.0, 6.0, 6.0));
+        assert!(live_bar(&mut d, Tf::D1, true, 90000, 6.0, 6.0, 6.0));
+    }
+
+    #[test]
+    fn tickers() {
+        let all = [("GC=F", "GOLD"), ("BTC-USD", "BTCUSD"), ("SUI20947-USD", "SUIUSD"), ("TRY=X", "USDTRY"), ("EURUSD=X", "EURUSD"), ("XAUG-USD", "GOLDGUSD"), ("BRK-B", "BRK-B"), ("2222.SR", "2222.SR"), ("C98-USD", "C98USD")];
+        for (a, b) in all {
+            assert_eq!(ticker(a), b);
+        }
+    }
+
+    #[test]
     fn price_format() {
+        assert_eq!(fmt_price(TOTAL3, 597.83e9), "597.83B");
         assert_eq!(fmt_price("X", 1234567.891), "1,234,567.89");
         assert_eq!(fmt_price("X", -0.13403), "-0.13403");
         assert_eq!(fmt_price(FED, 4.14), "4.14");

@@ -1,2 +1,6 @@
 /target
 *.log
+*.jks
+*.keystore
+HChart-settings*.json
+HChart-unreadable-*.json

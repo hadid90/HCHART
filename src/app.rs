@@ -1,40 +1,44 @@
-//! The main window: toolbars, watchlists, saved charts, dialogs, and keeping data fresh.
+//! The main window: toolbars, saved charts, dialogs, and keeping data fresh.
 use crate::chart::{data_tf, show, ChartRt, ChartState, ChartStyle, Compare, Env, Series, SeriesMap};
-use crate::data::{builtin_symbols, Feed, FedMove, Msg, Quote};
+use crate::data::{builtin_symbols, Coin, Feed, FedMove, Info, Msg, Quote, Tick};
 use crate::drawings::{self, Tool};
 use crate::indicators::{Indicator, Kind};
 use crate::model::*;
-use crate::store::{Layout, Saved, Store, Watchlist, Workspace};
+use crate::market::Market;
+use crate::platform;
+use crate::store::{Layout, Saved, Store, Watchlist, Workspace, SECTION};
 use crate::theme::{self, Accent, Mode, Palette, ACCENTS};
 use crate::widgets::{color_button, icon_button, width_menu};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Id, Key, Modifiers, Popup, Rect, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::Receiver;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Pick {
+pub(crate) enum Pick {
     Symbol,
     Watch,
     Compare,
 }
 
 #[derive(Clone, PartialEq)]
-enum NameFor {
+pub(crate) enum NameFor {
     SaveAs,
     RenameSaved(usize),
     NewList,
     RenameList,
+    /// A watchlist section: its place, and whether it is new.
+    Section(usize, bool),
 }
 
 /// Something that would replace the chart on screen.
 #[derive(Clone, Copy, PartialEq)]
-enum Next {
+pub(crate) enum Next {
     Open(usize),
     New,
 }
 
-enum Dialog {
+pub(crate) enum Dialog {
     Search { pick: Pick, text: String, sent: String, typed: f64, found: Vec<SymbolRef>, error: Option<String>, focus: bool },
     Indicators,
     Indicator(u64),
@@ -43,36 +47,70 @@ enum Dialog {
     Unsaved(Next),
     Confirm { text: String, act: Confirm },
     Settings,
+    About,
 }
 
 #[derive(Clone, Copy)]
-enum Confirm {
+pub(crate) enum Confirm {
     DeleteSaved(usize),
     DeleteList,
     ClearDrawings,
+    Import,
+}
+
+/// What fills the screen of a phone.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Page {
+    Chart,
+    Watch,
+    Market,
+}
+
+/// When the price of a symbol was last asked for over plain requests, which back up the live streams.
+struct Ask {
+    at: f64,
+    every: f64,
+    busy: bool,
 }
 
 pub struct App {
-    store: Store,
+    pub(crate) store: Store,
     saved_text: String,
     next_save: f64,
-    feed: Feed,
+    pub(crate) feed: Feed,
     rx: Receiver<Msg>,
     series: SeriesMap,
-    quotes: HashMap<String, Quote>,
-    quote_error: Option<String>,
-    quotes_busy: bool,
-    /// Last request per source: Yahoo, BTC dominance, Fed.
-    quotes_asked: [f64; 3],
+    pub(crate) quotes: HashMap<String, Quote>,
+    pub(crate) quote_error: Option<String>,
+    asks: HashMap<String, Ask>,
+    /// When a live price last came in, per symbol.
+    ticked: HashMap<String, f64>,
+    /// When a price last changed, and whether it rose.
+    pub(crate) flash: HashMap<String, (f64, bool)>,
+    streamed: BTreeSet<String>,
+    pub(crate) infos: HashMap<String, Info>,
+    pub(crate) sectors: HashMap<String, String>,
+    pub(crate) coins: Vec<Coin>,
+    pub(crate) coins_failed: bool,
+    coins_asked: f64,
+    pub(crate) logos: HashMap<u32, Option<egui::TextureHandle>>,
+    pub(crate) market: Market,
     fed: Vec<FedMove>,
     fed_asked: bool,
     rts: Vec<ChartRt>,
     tool: Option<Tool>,
-    dialog: Option<Dialog>,
+    pub(crate) dialog: Option<Dialog>,
+    /// A picked settings file that waits for a yes.
+    import: String,
+    icon: Option<egui::TextureHandle>,
     toasts: Vec<(String, f64)>,
-    pal: Palette,
+    pub(crate) pal: Palette,
     theme_checked: f64,
     charts_rect: Rect,
+    /// A narrow screen shows one page at a time.
+    pub(crate) phone: bool,
+    page: Page,
+    tools_open: bool,
     #[cfg(feature = "uitest")]
     script: crate::uitest::Script,
 }
@@ -119,17 +157,31 @@ impl App {
             series: HashMap::new(),
             quotes: HashMap::new(),
             quote_error: None,
-            quotes_busy: false,
-            quotes_asked: [-1e9; 3],
+            asks: HashMap::new(),
+            ticked: HashMap::new(),
+            flash: HashMap::new(),
+            streamed: BTreeSet::new(),
+            infos: HashMap::new(),
+            sectors: HashMap::new(),
+            coins: vec![],
+            coins_failed: false,
+            coins_asked: -1e9,
+            logos: HashMap::new(),
+            market: Market::default(),
             fed: vec![],
             fed_asked: false,
             rts: vec![],
             tool: None,
             dialog: None,
+            import: String::new(),
+            icon: None,
             toasts: warning.into_iter().map(|w| (w, 30.0)).collect(),
             pal,
             theme_checked: -1e9,
             charts_rect: Rect::NOTHING,
+            phone: false,
+            page: Page::Chart,
+            tools_open: false,
             #[cfg(feature = "uitest")]
             script: crate::uitest::Script::from_env(),
         };
@@ -137,7 +189,7 @@ impl App {
         app
     }
 
-    fn chart(&mut self) -> &mut ChartState {
+    pub(crate) fn chart(&mut self) -> &mut ChartState {
         let i = self.store.work.active;
         &mut self.store.work.charts[i]
     }
@@ -160,6 +212,7 @@ impl App {
         let p = Palette::new(dark, accent);
         if force || p != self.pal {
             p.apply(ctx);
+            platform::bars(dark);
             self.pal = p;
         }
     }
@@ -170,6 +223,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Candles { symbol, tf, tail, result } => {
+                    let sym = symbol.clone();
                     let s = self.series.entry((symbol, tf)).or_default();
                     s.loading = false;
                     match result {
@@ -184,17 +238,43 @@ impl App {
                         }
                         Err(e) => s.error = Some(e),
                     }
-                }
-                Msg::Quotes(list) => {
-                    for q in list {
-                        self.check_alerts(ctx, &q);
-                        self.quotes.insert(q.symbol.clone(), q);
+                    // The source can be a little behind the live price.
+                    if let Some(q) = self.quotes.get(&sym).filter(|_| self.ticked.contains_key(&sym)) {
+                        live_bar(&mut s.candles, tf, always_open(&sym), q.t, q.price, q.price, q.price);
                     }
                 }
-                Msg::QuotesDone { failed } => {
-                    self.quotes_busy = false;
-                    self.quote_error = failed;
+                Msg::Ticks(list) => {
+                    for t in list {
+                        self.ticked.insert(t.symbol.clone(), ctx.input(|i| i.time));
+                        self.price(ctx, t);
+                    }
                 }
+                Msg::Quote { symbol, result } => self.quote(ctx, symbol, result),
+                Msg::Sector { symbol, sector } => {
+                    self.sectors.insert(symbol, sector);
+                }
+                Msg::Coins(r) => {
+                    self.coins_failed = r.is_err();
+                    if let Ok(c) = r {
+                        self.coins = c;
+                    }
+                }
+                Msg::Logo { id, image } => {
+                    let t = image.map(|i| ctx.load_texture(format!("coin{id}"), i, egui::TextureOptions::LINEAR));
+                    self.logos.insert(id, t);
+                }
+                Msg::Market(p) => self.market.receive(p),
+                Msg::Found(Ok(s)) => self.open_chart(s),
+                Msg::Found(Err(e)) => self.toast(ctx, e, 5.0),
+                Msg::Note(t) => self.toast(ctx, t, 6.0),
+                Msg::Import(r) => match r.and_then(|text| Store::parse(&text).map(|s| (text, s))) {
+                    Ok((text, s)) => {
+                        let about = format!("Replace everything in this app with the file? It holds {} watchlists and {} saved charts.\nWhat you have now is kept in a backup file.", s.lists.len(), s.saved.len());
+                        self.import = text;
+                        self.dialog = Some(Dialog::Confirm { text: about, act: Confirm::Import });
+                    }
+                    Err(e) => self.toast(ctx, format!("Could not import: {e}"), 8.0),
+                },
                 Msg::Search { query, result } => {
                     if let Some(Dialog::Search { sent, found, error, .. }) = &mut self.dialog {
                         if *sent == query {
@@ -210,24 +290,103 @@ impl App {
         }
     }
 
-    /// Price lines with the bell on: tell once when price crosses, then switch the bell off.
-    fn check_alerts(&mut self, ctx: &egui::Context, q: &Quote) {
-        let Some(old) = self.quotes.get(&q.symbol).map(|o| o.price).filter(|o| *o != q.price) else { return };
-        let hits = crossed(&mut self.store.work, q, old);
-        for level in hits {
-            let up = if q.price > old { "rose" } else { "fell" };
-            self.alert(ctx, format!("{} {up} through {}", self.name_of(&q.symbol), fmt_price(&q.symbol, level)));
+    /// A price from a plain request. Live prices are newer, so they win.
+    fn quote(&mut self, ctx: &egui::Context, symbol: String, result: Result<(Quote, Option<Info>), String>) {
+        let now = ctx.input(|i| i.time);
+        let a = self.asks.entry(symbol.clone()).or_insert(Ask { at: now, every: 10.0, busy: false });
+        a.busy = false;
+        let (q, info) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.quote_error = Some(e);
+                return;
+            }
+        };
+        self.quote_error = None;
+        if let Some(i) = info {
+            self.infos.insert(symbol.clone(), i);
         }
+        let live = self.ticked.get(&symbol).is_some_and(|t| now - t < 20.0);
+        let t = Tick { symbol: symbol.clone(), t: q.t, price: q.price, lo: q.price, hi: q.price, ..Default::default() };
+        let Some(old) = self.quotes.get_mut(&symbol) else {
+            self.quotes.insert(symbol, q);
+            self.price(ctx, t);
+            return;
+        };
+        // Ask less often while a market is closed.
+        a.every = if old.price == q.price { (a.every * 1.5).min(60.0) } else { 10.0 };
+        (old.vol, old.prev) = (q.vol.or(old.vol), q.prev);
+        old.ext = q.ext.or(old.ext);
+        if !live && q.t >= old.t {
+            self.price(ctx, t);
+        }
+    }
+
+    /// Put a new price into the watchlist, the charts and everything worked out from it.
+    fn price(&mut self, ctx: &egui::Context, t: Tick) {
+        let now = ctx.input(|i| i.time);
+        if let Some(q) = self.quotes.get_mut(&t.symbol) {
+            if t.ext.is_some() {
+                q.ext = t.ext;
+                return;
+            }
+            // Out of order, or another coin with the same ticker.
+            if t.t < q.t - 2 || (t.prev.is_none() && (t.price / q.price - 1.0).abs() > 0.3) {
+                return;
+            }
+            let old = q.price;
+            (q.price, q.t) = (t.price, t.t.max(q.t));
+            q.prev = t.prev.unwrap_or(q.prev);
+            q.vol = t.vol.or(q.vol);
+            if old != t.price {
+                self.flash.insert(t.symbol.clone(), (now, t.price > old));
+                let q = q.clone();
+                // Price lines with the bell on: tell once when price crosses, then switch the bell off.
+                for level in crossed(&mut self.store.work, &q, old) {
+                    let way = if q.price > old { "rose" } else { "fell" };
+                    self.alert(ctx, format!("{} {way} through {}", self.name_of(&q.symbol), fmt_price(&q.symbol, level)));
+                }
+            }
+        } else if t.ext.is_some() {
+            return;
+        } else if let Some(prev) = t.prev {
+            self.quotes.insert(t.symbol.clone(), Quote { symbol: t.symbol.clone(), price: t.price, prev, t: t.t, vol: t.vol, ext: None });
+        }
+        if t.symbol != FED {
+            for ((_, tf), s) in self.series.iter_mut().filter(|(k, _)| k.0 == t.symbol) {
+                if live_bar(&mut s.candles, *tf, always_open(&t.symbol), t.t, t.price, t.lo, t.hi) {
+                    s.rev += 1;
+                }
+            }
+        }
+        // Gold per gram follows gold and the exchange rate.
+        let grams: Vec<String> = self.wanted().into_iter().filter(|s| gram_of(s).is_some_and(|(g, fx)| g == t.symbol || fx.as_ref() == Some(&t.symbol))).collect();
+        for symbol in grams {
+            let rate = match gram_of(&symbol).and_then(|g| g.1) {
+                Some(f) => self.quotes.get(&f).map(|q| (q.price, q.prev)),
+                None => Some((1.0, 1.0)),
+            };
+            let (Some(g), Some(r)) = (self.quotes.get("GC=F"), rate) else { continue };
+            let (price, prev) = (g.price * r.0 / GRAMS_PER_OUNCE, g.prev * r.1 / GRAMS_PER_OUNCE);
+            let (t, vol) = (g.t, g.vol);
+            self.ticked.insert(symbol.clone(), now);
+            self.price(ctx, Tick { symbol, t, price, lo: price, hi: price, prev: Some(prev), vol, ext: None });
+        }
+    }
+
+    /// Every symbol whose price is on screen or has a bell.
+    fn wanted(&self) -> BTreeSet<String> {
+        let w = &self.store.work;
+        let list = self.store.lists[self.store.list].items.iter().map(|s| &s.symbol).filter(|s| !s.starts_with(SECTION));
+        let shown = w.charts[..w.layout.count()].iter().flat_map(|c| std::iter::once(&c.sym.symbol).chain(c.compare.iter().map(|x| &x.sym.symbol)));
+        let belled = w.charts.iter().flat_map(|c| c.drawings.iter().filter(|(_, l)| l.iter().any(|d| d.alert)).map(|(s, _)| s));
+        list.chain(shown).chain(belled).cloned().collect()
     }
 
     fn alert(&mut self, ctx: &egui::Context, text: String) {
         self.toast(ctx, text, 60.0);
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-        #[cfg(windows)]
-        // SAFETY: plain Win32 call that only takes a sound number.
-        unsafe {
-            windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40);
-        }
+        platform::alert_sound();
     }
 
     fn name_of(&self, symbol: &str) -> String {
@@ -249,10 +408,12 @@ impl App {
         }
         for key in need {
             let s = self.series.entry(key.clone()).or_insert_with(|| Series { asked: -1e9, ..Default::default() });
+            // Live prices keep the newest bar moving; these requests fill in volume and anything missed.
+            let live = self.ticked.get(&key.0).is_some_and(|t| now - t < 20.0);
             let every = match key.0.as_str() {
                 FED => 900.0,
-                BTC_DOM => 60.0,
-                _ if s.candles.is_empty() => 30.0,
+                BTC_DOM | TOTAL3 => 60.0,
+                _ if s.candles.is_empty() || live => 30.0,
                 _ if key.1.intraday() => 10.0,
                 _ => 20.0,
             };
@@ -266,31 +427,53 @@ impl App {
             }
         }
 
-        if !self.quotes_busy {
-            let mut want: Vec<String> = self.store.lists[self.store.list].items.iter().map(|s| s.symbol.clone()).collect();
-            for c in &self.store.work.charts {
-                let belled = c.drawings.iter().filter(|(_, l)| l.iter().any(|d| d.alert));
-                want.extend(belled.map(|(s, _)| s.clone()));
-            }
-            want.sort();
-            want.dedup();
-            let source = |s: &str| match s {
-                BTC_DOM => 1,
-                FED => 2,
-                _ => 0,
-            };
-            let due: Vec<bool> = (0..3).map(|k| now - self.quotes_asked[k] >= [10.0, 60.0, 900.0][k]).collect();
-            let quotes = &self.quotes;
-            let asked = &self.quotes_asked;
-            // Symbols without a price yet do not wait for the slow sources' turn.
-            want.retain(|s| due[source(s)] || (!quotes.contains_key(s) && now - asked[source(s)] > 5.0));
-            if !want.is_empty() {
-                for s in &want {
-                    self.quotes_asked[source(s)] = now;
+        // A gram price is worked out from gold and an exchange rate.
+        let mut want = BTreeSet::new();
+        for s in self.wanted() {
+            match gram_of(&s) {
+                Some((gold, fx)) => want.extend(fx.into_iter().chain([gold.to_string()])),
+                None => {
+                    want.insert(s);
                 }
-                self.quotes_busy = true;
-                self.feed.quotes(want);
             }
+        }
+        let panels = self.store.settings.market.clone();
+        let market = if self.phone { self.page == Page::Market } else { panels.show };
+        if market && panels.mood {
+            want.insert("^VIX".into());
+        }
+        if want != self.streamed {
+            self.feed.live.want(want.clone());
+            self.streamed = want.clone();
+        }
+        let mut busy = self.asks.values().filter(|a| a.busy && now - a.at < 40.0).count();
+        for s in &want {
+            let live = self.ticked.get(s).is_some_and(|t| now - t < 20.0);
+            let a = self.asks.entry(s.clone()).or_insert(Ask { at: -1e9, every: 10.0, busy: false });
+            let every = match s.as_str() {
+                FED => 900.0,
+                BTC_DOM | TOTAL3 => 60.0,
+                _ if live => 60.0,
+                _ => a.every,
+            };
+            let wait = if self.quotes.contains_key(s) { every } else { 10.0 };
+            // A request that never answered does not block the next one.
+            if busy < 8 && (!a.busy || now - a.at > 40.0) && now - a.at >= wait {
+                (a.at, a.busy) = (now, true);
+                busy += 1;
+                self.feed.quote(s);
+            }
+        }
+
+        if market {
+            self.market.poll(&self.feed, &panels, now);
+        }
+        let totals = want.contains(BTC_DOM) || want.contains(TOTAL3);
+        let lists = market && (panels.trending || panels.gainers || panels.losers);
+        let every = if self.coins_failed || totals || lists { 60.0 } else { 3600.0 };
+        if now - self.coins_asked >= every {
+            self.coins_asked = now;
+            self.feed.coins();
         }
     }
 
@@ -357,7 +540,8 @@ impl App {
         let w = &mut self.store.work;
         w.layout = l;
         // New charts start on the next watchlist symbols, which is more useful than copies.
-        let mut fresh = self.store.lists[self.store.list].items.iter();
+        let more = [("SOL-USD", "Solana"), ("XRP-USD", "XRP"), ("BNB-USD", "BNB"), ("SI=F", "Silver"), ("CL=F", "Crude Oil"), ("DX-Y.NYB", "US Dollar Index"), ("^GSPC", "S&P 500"), ("^NDX", "Nasdaq 100"), ("EURUSD=X", "Euro in US dollars"), ("^TNX", "US 10-Year Yield"), ("DOGE-USD", "Dogecoin"), ("HG=F", "Copper"), ("NG=F", "Natural Gas"), ("^DJI", "Dow Jones"), ("GBPUSD=X", "British pound in US dollars")].map(|(s, n)| SymbolRef::new(s, n));
+        let mut fresh = self.store.lists[self.store.list].items.iter().filter(|s| !s.symbol.starts_with(SECTION)).chain(&more);
         while w.charts.len() < l.count() {
             let sym = fresh.find(|s| !w.charts.iter().any(|c| c.sym.symbol == s.symbol)).cloned();
             let mut c = ChartState::new(sym.unwrap_or_else(|| w.charts[0].sym.clone()));
@@ -367,14 +551,23 @@ impl App {
         w.active = w.active.min(l.count() - 1);
     }
 
-    fn open_search(&mut self, pick: Pick, text: String) {
+    pub(crate) fn open_chart(&mut self, s: SymbolRef) {
+        self.chart().set_symbol(s);
+        self.page = Page::Chart;
+    }
+
+    pub(crate) fn ask_name(&mut self, what: NameFor, text: &str) {
+        self.dialog = Some(Dialog::Name { what, text: text.into(), focus: true });
+    }
+
+    pub(crate) fn open_search(&mut self, pick: Pick, text: String) {
         self.dialog = Some(Dialog::Search { pick, text, sent: String::new(), typed: 0.0, found: vec![], error: None, focus: true });
     }
 
     // ---- keyboard ----
 
     fn keys(&mut self, ctx: &egui::Context) {
-        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack));
         if self.dialog.is_some() {
             if esc && !Popup::is_any_open(ctx) {
                 self.dialog = None;
@@ -430,10 +623,51 @@ impl App {
     // ---- panels ----
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        if self.phone {
+            egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal(|ui| self.top_items(ui)));
+        } else {
+            ui.horizontal_wrapped(|ui| self.top_items(ui));
+        }
+    }
+
+    fn layout_menu(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let now = self.store.work.layout;
+        egui::Grid::new("layouts").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
+            for (i, (l, n)) in Layout::ALL.into_iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(64.0, 58.0), Sense::click());
+                let on = now == l;
+                if on || resp.hovered() {
+                    ui.painter().rect_filled(r, 6.0, if on { pal.accent } else { pal.raised });
+                }
+                let c = if on { pal.on_accent } else { pal.text };
+                let pic = r.min + vec2(11.0, 6.0);
+                for [x0, y0, x1, y1] in l.cells(false) {
+                    let q = Rect::from_min_max(pic + vec2(x0 * 42.0, y0 * 30.0), pic + vec2(x1 * 42.0, y1 * 30.0));
+                    ui.painter().rect_stroke(q.shrink(0.8), 1.5, Stroke::new(1.2_f32, c), egui::StrokeKind::Inside);
+                }
+                ui.painter().text(pos2(r.center().x, r.bottom() - 11.0), Align2::CENTER_CENTER, l.count(), egui::FontId::proportional(12.0), c);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n));
+                if resp.on_hover_text(n).clicked() {
+                    self.set_layout(l);
+                    ui.close();
+                }
+                if i % 3 == 2 {
+                    ui.end_row();
+                }
+            }
+        });
+    }
+
+    fn top_items(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
-        ui.horizontal_wrapped(|ui| {
+        {
             ui.spacing_mut().item_spacing.x = 4.0;
+            if self.phone && icon_button(ui, ic::PENCIL_SIMPLE_LINE, 19.0, "Drawing tools", self.tools_open).clicked() {
+                self.tools_open = !self.tools_open;
+                self.tool = None;
+            }
             let name = self.chart().sym.name.clone();
             if ui.button(RichText::new(format!("{}  {name}", ic::MAGNIFYING_GLASS)).strong()).on_hover_text("Change symbol (or just start typing)").clicked() {
                 self.open_search(Pick::Symbol, String::new());
@@ -482,14 +716,7 @@ impl App {
                 }
             }
             ui.separator();
-            let now = self.store.work.layout;
-            ui.menu_button(format!("{} Layout", ic::SQUARES_FOUR), |ui| {
-                for (l, n) in Layout::ALL {
-                    if ui.add(egui::Button::selectable(now == l, n)).clicked() {
-                        self.set_layout(l);
-                    }
-                }
-            });
+            ui.menu_button(format!("{} Layout", ic::SQUARES_FOUR), |ui| self.layout_menu(ui));
             let title = self.store.open.clone().unwrap_or_else(|| "Unsaved chart".into());
             let star = if self.changed() { "*" } else { "" };
             ui.menu_button(format!("{} {title}{star} {}", ic::FLOPPY_DISK, ic::CARET_DOWN), |ui| {
@@ -520,14 +747,21 @@ impl App {
             if icon_button(ui, ic::CAMERA, 17.0, "Save a picture of the chart", false).clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new("picture")));
             }
-            let w = self.store.settings.show_watchlist;
-            if icon_button(ui, ic::LIST_BULLETS, 17.0, "Watchlist", w).clicked() {
-                self.store.settings.show_watchlist = !w;
+            if !self.phone {
+                let s = &mut self.store.settings;
+                for (on, icon, tip) in [(&mut s.show_watchlist, ic::LIST_BULLETS, "Watchlist"), (&mut s.market.show, ic::NEWSPAPER, "Market panels: fear and greed, news, trending, gainers, losers")] {
+                    if icon_button(ui, icon, 17.0, tip, *on).clicked() {
+                        *on = !*on;
+                    }
+                }
             }
-            if icon_button(ui, ic::GEAR_SIX, 17.0, "Settings and theme", false).clicked() {
+            if icon_button(ui, ic::GEAR_SIX, 17.0, "Settings, export and import", false).clicked() {
                 self.dialog = Some(Dialog::Settings);
             }
-        });
+            if icon_button(ui, ic::INFO, 17.0, "About HChart", false).clicked() {
+                self.dialog = Some(Dialog::About);
+            }
+        }
     }
 
     fn tool_bar(&mut self, ui: &mut Ui) {
@@ -575,142 +809,23 @@ impl App {
         });
     }
 
-    fn watchlist(&mut self, ui: &mut Ui) {
-        let pal = self.pal;
-        let current = self.chart().sym.symbol.clone();
-        ui.horizontal(|ui| {
-            let name = self.store.lists[self.store.list].name.clone();
-            ui.menu_button(RichText::new(format!("{name} {}", ic::CARET_DOWN)).strong().size(14.5), |ui| {
-                ui.set_min_width(170.0);
-                for i in 0..self.store.lists.len() {
-                    let n = self.store.lists[i].name.clone();
-                    if ui.add(egui::Button::selectable(i == self.store.list, n)).clicked() {
-                        self.store.list = i;
-                    }
-                }
-                ui.separator();
-                if ui.button(format!("{} New watchlist...", ic::PLUS)).clicked() {
-                    self.dialog = Some(Dialog::Name { what: NameFor::NewList, text: String::new(), focus: true });
-                }
-                if ui.button(format!("{} Rename...", ic::PENCIL_SIMPLE)).clicked() {
-                    self.dialog = Some(Dialog::Name { what: NameFor::RenameList, text: name.clone(), focus: true });
-                }
-                if ui.add_enabled(self.store.lists.len() > 1, egui::Button::new(format!("{} Delete...", ic::TRASH))).clicked() {
-                    self.dialog = Some(Dialog::Confirm { text: format!("Delete the watchlist \"{name}\"?"), act: Confirm::DeleteList });
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, ic::PLUS, 17.0, "Add a symbol", false).clicked() {
-                    self.open_search(Pick::Watch, String::new());
-                }
-            });
-        });
-        ui.add_space(2.0);
-        let up = Color32::from_rgb(self.store.settings.up[0], self.store.settings.up[1], self.store.settings.up[2]);
-        let dn = Color32::from_rgb(self.store.settings.down[0], self.store.settings.down[1], self.store.settings.down[2]);
-        let items = self.store.lists[self.store.list].items.clone();
-        let mut open = None;
-        let mut remove = None;
-        let mut shift = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for (i, s) in items.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-                let over = ui.rect_contains_pointer(r);
-                if s.symbol == current || over {
-                    ui.painter().rect_filled(r, 5.0, pal.raised);
-                }
-                if s.symbol == current {
-                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0.0, 9.0), vec2(3.0, 24.0)), 2.0, pal.accent);
-                }
-                let f = egui::FontId::proportional;
-                let left = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(r.right() - 92.0, r.bottom())));
-                left.text(pos2(r.left() + 10.0, r.top() + 13.0), Align2::LEFT_CENTER, &s.name, f(13.5), pal.text);
-                left.text(pos2(r.left() + 10.0, r.top() + 30.0), Align2::LEFT_CENTER, &s.symbol, f(11.0), pal.muted);
-                let x = r.right() - if over { 28.0 } else { 8.0 };
-                match self.quotes.get(&s.symbol) {
-                    Some(q) => {
-                        // For rates and shares of a whole, points say more than percent of percent.
-                        let points = s.symbol == FED || s.symbol == BTC_DOM;
-                        let d = q.price - q.prev;
-                        let (c, t) = if points { (d, format!("{d:+.2}")) } else { (d, format!("{:+.2}%", if q.prev != 0.0 { d / q.prev * 100.0 } else { 0.0 })) };
-                        let unit = if points { "%" } else { "" };
-                        ui.painter().text(pos2(x, r.top() + 13.0), Align2::RIGHT_CENTER, fmt_price(&s.symbol, q.price) + unit, f(13.5), pal.text);
-                        let col = if c > 0.0 { up } else if c < 0.0 { dn } else { pal.muted };
-                        ui.painter().text(pos2(x, r.top() + 30.0), Align2::RIGHT_CENTER, t, f(11.5), col);
-                    }
-                    None => {
-                        ui.painter().text(pos2(x, r.center().y), Align2::RIGHT_CENTER, "...", f(13.0), pal.muted);
-                    }
-                }
-                if over {
-                    let b = Rect::from_center_size(pos2(r.right() - 13.0, r.center().y), vec2(20.0, 20.0));
-                    let xr = ui.interact(b, ui.id().with(("remove", &s.symbol)), Sense::click()).on_hover_text("Remove from watchlist");
-                    ui.painter().text(b.center(), Align2::CENTER_CENTER, ic::X, f(13.0), if xr.hovered() { dn } else { pal.muted });
-                    if xr.clicked() {
-                        remove = Some(i);
-                    }
-                }
-                resp.context_menu(|ui| {
-                    if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() {
-                        shift = Some((i, i - 1));
-                    }
-                    if ui.add_enabled(i + 1 < items.len(), egui::Button::new("Move down")).clicked() {
-                        shift = Some((i, i + 1));
-                    }
-                    if ui.button("Remove").clicked() {
-                        remove = Some(i);
-                    }
-                });
-                if resp.clicked() && remove.is_none() {
-                    open = Some(s.clone());
-                }
-            }
-            if items.is_empty() {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("This watchlist is empty").color(pal.muted));
-                    if ui.button("Add a symbol").clicked() {
-                        self.open_search(Pick::Watch, String::new());
-                    }
-                });
-            }
-            if let Some(e) = &self.quote_error {
-                ui.add_space(8.0);
-                ui.label(RichText::new(e).small().color(pal.muted));
-            }
-        });
-        let list = &mut self.store.lists[self.store.list].items;
-        if let Some((a, b)) = shift {
-            list.swap(a, b);
-        }
-        if let Some(i) = remove {
-            list.remove(i);
-        }
-        if let Some(s) = open {
-            self.chart().set_symbol(s);
-        }
-    }
-
     fn charts(&mut self, ui: &mut Ui) {
         let full = ui.max_rect();
         self.charts_rect = full;
         let w = &self.store.work;
         let (n, active) = (w.layout.count(), w.active);
-        let g = 2.0;
-        let (hx, hy) = (full.center().x, full.center().y);
-        let (l, r, t, b) = (full.left(), full.right(), full.top(), full.bottom());
-        let cell = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
-        let rects = match w.layout {
-            Layout::One => vec![full],
-            Layout::Columns => vec![cell(l, t, hx - g, b), cell(hx + g, t, r, b)],
-            Layout::Rows => vec![cell(l, t, r, hy - g), cell(l, hy + g, r, b)],
-            Layout::Three => {
-                let x = l + full.width() * 0.62;
-                vec![cell(l, t, x - g, b), cell(x + g, t, r, hy - g), cell(x + g, hy + g, r, b)]
-            }
-            Layout::Four => vec![cell(l, t, hx - g, hy - g), cell(hx + g, t, r, hy - g), cell(l, hy + g, hx - g, b), cell(hx + g, hy + g, r, b)],
-        };
+        let part = |a: f32, b: f32, k: f32| a + (b - a) * k;
+        // Gaps on inner edges only.
+        let gap = |k: f32| if k <= 0.001 || k >= 0.999 { 0.0 } else { 1.0 };
+        let rects: Vec<Rect> = w
+            .layout
+            .cells(full.height() > full.width() * 1.1)
+            .iter()
+            .map(|[x0, y0, x1, y1]| {
+                let min = pos2(part(full.left(), full.right(), *x0) + gap(*x0), part(full.top(), full.bottom(), *y0) + gap(*y0));
+                Rect::from_min_max(min, pos2(part(full.left(), full.right(), *x1) - gap(*x1), part(full.top(), full.bottom(), *y1) - gap(*y1)))
+            })
+            .collect();
         ui.painter().rect_filled(full, 0.0, self.pal.border);
         self.rts.resize_with(self.store.work.charts.len(), ChartRt::default);
         let mut notes = vec![];
@@ -781,10 +896,12 @@ impl App {
                 NameFor::RenameSaved(_) => "Rename chart".into(),
                 NameFor::NewList => "New watchlist".into(),
                 NameFor::RenameList => "Rename watchlist".into(),
+                NameFor::Section(_, new) => if *new { "New section" } else { "Rename section" }.into(),
             },
             Dialog::Unsaved(_) => "Save your changes?".into(),
             Dialog::Confirm { .. } => "Please confirm".into(),
             Dialog::Settings => "Settings".into(),
+            Dialog::About => "About HChart".into(),
         };
         // The settings of an indicator stay off centre, so its effect can be seen while changing it.
         let side = matches!(d, Dialog::Indicator(_));
@@ -796,6 +913,7 @@ impl App {
         };
         w.show(ctx, |ui| {
             ui.set_min_width(300.0);
+            ui.set_max_width(ctx.content_rect().width() - 30.0);
             keep = match &mut d {
                 Dialog::Search { .. } => self.search_ui(ui, &mut d),
                 Dialog::Indicators => self.indicators_ui(ui),
@@ -805,6 +923,7 @@ impl App {
                 Dialog::Unsaved(next) => self.unsaved_ui(ui, *next),
                 Dialog::Confirm { text, act } => self.confirm_ui(ui, text, *act),
                 Dialog::Settings => self.settings_ui(ui),
+                Dialog::About => self.about_ui(ui),
             };
         });
         // A dialog may have opened another one; that one wins.
@@ -816,7 +935,8 @@ impl App {
     fn search_ui(&mut self, ui: &mut Ui, d: &mut Dialog) -> bool {
         let Dialog::Search { pick, text, sent, typed, found, error, focus } = d else { return false };
         let pal = self.pal;
-        ui.set_min_size(vec2(440.0, 420.0));
+        let room = ui.ctx().content_rect().size();
+        ui.set_min_size(vec2(440.0_f32.min(room.x - 34.0), 420.0_f32.min(room.y * 0.5)));
         let now = ui.input(|i| i.time);
         let hint = "Gold, AAPL, EURUSD, 2222.SR ...";
         let edit = egui::TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).margin(vec2(8.0, 7.0)).show(ui);
@@ -847,13 +967,13 @@ impl App {
         }
         let low = q.to_lowercase();
         let hit = |s: &SymbolRef| s.name.to_lowercase().contains(&low) || s.symbol.to_lowercase().contains(&low);
-        let mut rows: Vec<SymbolRef> = self.store.lists.iter().flat_map(|l| l.items.clone()).chain(Watchlist::standard().items).chain(builtin_symbols()).filter(hit).collect();
+        let mut rows: Vec<SymbolRef> = self.store.lists.iter().flat_map(|l| l.items.clone()).filter(|s| !s.symbol.starts_with(SECTION)).chain(Watchlist::standard().items).chain(builtin_symbols()).filter(hit).collect();
         rows.extend(found.iter().cloned());
         let mut seen = std::collections::HashSet::new();
         rows.retain(|r| seen.insert(r.symbol.clone()));
         let enter = ui.input(|i| i.key_pressed(Key::Enter));
         let mut chosen = None;
-        egui::ScrollArea::vertical().max_height(370.0).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(370.0_f32.min(room.y * 0.5 - 40.0)).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for (i, s) in rows.iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
@@ -909,7 +1029,7 @@ impl App {
 
     fn indicators_ui(&mut self, ui: &mut Ui) -> bool {
         let pal = self.pal;
-        ui.set_min_width(430.0);
+        ui.set_min_width(430.0_f32.min(ui.ctx().content_rect().width() - 34.0));
         for k in Kind::ALL {
             let d = k.def();
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
@@ -990,7 +1110,8 @@ impl App {
 
     fn saved_ui(&mut self, ui: &mut Ui) -> bool {
         let pal = self.pal;
-        ui.set_min_width(420.0);
+        let wide = 420.0_f32.min(ui.ctx().content_rect().width() - 34.0);
+        ui.set_min_width(wide);
         let mut open = None;
         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
             for i in 0..self.store.saved.len() {
@@ -1001,7 +1122,7 @@ impl App {
                 let about = format!("{}  ·  {when}", syms.join(", "));
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(290.0);
+                        ui.set_width(wide - 130.0);
                         ui.label(RichText::new(&name).strong());
                         ui.add(egui::Label::new(RichText::new(about).small().color(pal.muted)).truncate());
                     });
@@ -1039,6 +1160,10 @@ impl App {
             NameFor::SaveAs => None,
             NameFor::RenameSaved(i) => saved(&name).filter(|k| k != i).map(|_| "Another chart already has this name"),
             NameFor::NewList => self.store.lists.iter().any(|l| l.name == name).then_some("You already have a list with this name"),
+            NameFor::Section(i, new) => {
+                let s = format!("{SECTION}{name}");
+                self.store.lists[self.store.list].items.iter().enumerate().any(|(k, x)| x.symbol == s && (*new || k != *i)).then_some("This list already has a section with this name")
+            }
             NameFor::RenameList => self.store.lists.iter().enumerate().any(|(i, l)| l.name == name && i != self.store.list).then_some("You already have a list with this name"),
         };
         let replaces = *what == NameFor::SaveAs && saved(&name).is_some();
@@ -1066,11 +1191,21 @@ impl App {
                         s.name = name.clone();
                     }
                     NameFor::NewList => {
-                        self.store.lists.push(Watchlist { name: name.clone(), items: vec![] });
+                        self.store.lists.push(Watchlist { name: name.clone(), items: vec![], closed: vec![] });
                         self.store.list = self.store.lists.len() - 1;
                         self.open_search(Pick::Watch, String::new());
                     }
                     NameFor::RenameList => self.store.lists[self.store.list].name = name.clone(),
+                    NameFor::Section(i, new) => {
+                        self.store.settings.watch.group = crate::store::Group::Sections;
+                        let items = &mut self.store.lists[self.store.list].items;
+                        let s = SymbolRef::new(&format!("{SECTION}{name}"), &name);
+                        if *new {
+                            items.insert((*i).min(items.len()), s);
+                        } else if let Some(x) = items.get_mut(*i) {
+                            *x = s;
+                        }
+                    }
                 }
             }
         });
@@ -1110,7 +1245,7 @@ impl App {
         ui.add_space(6.0);
         let mut keep = true;
         ui.horizontal(|ui| {
-            if ui.button("Delete").clicked() {
+            if ui.button(if matches!(act, Confirm::Import) { "Replace" } else { "Delete" }).clicked() {
                 keep = false;
                 match act {
                     Confirm::DeleteSaved(i) => {
@@ -1123,6 +1258,13 @@ impl App {
                     Confirm::DeleteList => {
                         self.store.lists.remove(self.store.list);
                         self.store.list = 0;
+                    }
+                    Confirm::Import => {
+                        let r = self.store.import(&std::mem::take(&mut self.import));
+                        self.rts.clear();
+                        self.refresh_theme(ui.ctx(), true);
+                        let text = r.map_or_else(|e| format!("Could not import: {e}"), |()| "Imported. Your watchlists, charts and settings are here now.".into());
+                        self.toast(ui.ctx(), text, 6.0);
                     }
                     Confirm::ClearDrawings => {
                         let a = self.store.work.active;
@@ -1142,11 +1284,12 @@ impl App {
     fn settings_ui(&mut self, ui: &mut Ui) -> bool {
         let pal = self.pal;
         let s = &mut self.store.settings;
-        ui.set_min_width(380.0);
+        let wide = 380.0_f32.min(ui.ctx().content_rect().width() - 34.0);
+        ui.set_min_width(wide);
         ui.label(RichText::new("Theme").strong());
         ui.horizontal(|ui| {
             for (m, g, n) in [(Mode::Light, ic::SUN, "Light"), (Mode::Dark, ic::MOON, "Dark"), (Mode::System, ic::DESKTOP, "System")] {
-                if ui.add_sized([110.0, 30.0], egui::Button::selectable(s.mode == m, format!("{g}  {n}"))).clicked() {
+                if ui.add_sized([wide / 3.0 - 6.0, 30.0], egui::Button::selectable(s.mode == m, format!("{g}  {n}"))).clicked() {
                     s.mode = m;
                 }
             }
@@ -1196,8 +1339,63 @@ impl App {
         });
         ui.add_space(8.0);
         ui.separator();
-        ui.label(RichText::new(format!("HChart {}. Prices from Yahoo Finance, BTC dominance from CoinMarketCap, Fed rate from the New York Fed. Futures and indices can be 10 to 15 minutes late.", env!("CARGO_PKG_VERSION"))).small().color(pal.muted));
+        ui.label(RichText::new("Your data").strong());
+        ui.label(RichText::new("Watchlists, saved charts, drawings and settings are all in one file. Export it here and import it on another computer or phone to have the same there.").size(12.0).color(pal.muted));
+        ui.horizontal(|ui| {
+            if ui.button(format!("{} Export...", ic::EXPORT)).clicked() {
+                if let Ok(t) = serde_json::to_string_pretty(&self.store) {
+                    platform::export(t, self.feed.tx.clone(), ui.ctx().clone());
+                }
+            }
+            if ui.button(format!("{} Import...", ic::DOWNLOAD_SIMPLE)).clicked() {
+                platform::import(self.feed.tx.clone(), ui.ctx().clone());
+            }
+        });
+        if !cfg!(target_os = "android") {
+            ui.label(RichText::new(crate::store::path().display().to_string()).size(11.0).color(pal.muted));
+        }
         self.refresh_theme(ui.ctx(), false);
+        true
+    }
+
+    fn about_ui(&mut self, ui: &mut Ui) -> bool {
+        let pal = self.pal;
+        ui.set_width(420.0_f32.min(ui.ctx().content_rect().width() - 34.0));
+        ui.horizontal(|ui| {
+            let icon = self.icon.get_or_insert_with(|| {
+                let i = image::load_from_memory(include_bytes!("../assets/hchart.png")).expect("icon").to_rgba8();
+                let i = egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i);
+                ui.ctx().load_texture("icon", i, egui::TextureOptions::LINEAR)
+            });
+            ui.add(egui::Image::new(&*icon).fit_to_exact_size(vec2(56.0, 56.0)));
+            ui.vertical(|ui| {
+                ui.label(RichText::new("HChart").size(22.0).strong());
+                ui.label(RichText::new(format!("Version {} for {}", env!("CARGO_PKG_VERSION"), if cfg!(target_os = "android") { "Android" } else { "Windows" })).color(pal.muted));
+            });
+        });
+        ui.add_space(4.0);
+        ui.label("A light charting app with drawing tools, indicators, watchlists and a market overview. It is written in Rust, needs no account and no browser, and keeps your data on your own device.");
+        ui.hyperlink_to("Project page on GitHub", "https://github.com/hadid90/HCHART");
+        ui.separator();
+        ui.label(RichText::new("Where the data comes from").strong());
+        egui::Grid::new("sources").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
+            for (what, from) in [
+                ("Live coin prices", "Coinbase"),
+                ("Other prices, all history", "Yahoo Finance"),
+                ("Dominance, TOTAL3, gainers", "CoinMarketCap"),
+                ("Fed funds rate", "New York Fed"),
+                ("Fear and greed", "alternative.me"),
+                ("Trending coins", "CoinGecko"),
+                ("News", "CNBC, Cointelegraph, Decrypt"),
+                ("Economic events", "Forex Factory"),
+            ] {
+                ui.label(RichText::new(what).size(12.0).color(pal.muted));
+                ui.label(RichText::new(from).size(12.0));
+                ui.end_row();
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(RichText::new("These are free feeds. Futures and stock indices can be 10 to 15 minutes late. Between CoinMarketCap's updates, dominance and TOTAL3 are worked out from the live prices of the largest coins. Nothing here is investment advice.").size(11.5).color(pal.muted));
         true
     }
 
@@ -1236,27 +1434,70 @@ impl App {
         let Some((img, data)) = shot else { return };
         #[cfg(feature = "uitest")]
         if let Some(path) = data.data.as_ref().and_then(|d| d.downcast_ref::<std::path::PathBuf>()) {
-            write_png(&img, path).expect("test screenshot");
+            std::fs::write(path, png(&img).unwrap()).expect("test screenshot");
             return;
         }
         let _ = data;
         let part = img.region(&self.charts_rect, Some(ctx.pixels_per_point()));
-        let home = std::env::var_os("USERPROFILE").or(std::env::var_os("HOME")).unwrap_or_default();
-        let dir = std::path::PathBuf::from(home).join("Pictures").join("HChart");
         let sym: String = self.chart().sym.symbol.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
-        let path = dir.join(format!("{sym} {}.png", chrono::Local::now().format("%Y-%m-%d %H-%M-%S")));
-        let done = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| write_png(&part, &path));
-        let text = match done {
-            Ok(()) => format!("Picture saved to {}", path.display()),
-            Err(e) => format!("Could not save the picture: {e}"),
-        };
+        let name = format!("{sym} {}.png", chrono::Local::now().format("%Y-%m-%d %H-%M-%S"));
+        let done = png(&part).and_then(|b| platform::save_picture(&b, &name));
+        let text = done.unwrap_or_else(|e| format!("Could not save the picture: {e}"));
         self.toast(ctx, text, 6.0);
     }
 }
 
-fn write_png(img: &egui::ColorImage, path: &std::path::Path) -> Result<(), String> {
+fn png(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
     let raw: Vec<u8> = img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
-    image::save_buffer(path, &raw, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgb8).map_err(|e| e.to_string())
+    let img = image::RgbImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw).ok_or("empty picture")?;
+    let mut out = std::io::Cursor::new(vec![]);
+    img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+impl App {
+    /// One page at a time, with the pages along the bottom.
+    fn phone_ui(&mut self, ctx: &egui::Context) {
+        let pal = self.pal;
+        let bar = |x: i8, y: i8| egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(x, y));
+        egui::TopBottomPanel::bottom("pages").frame(bar(4, 3)).exact_height(50.0).show(ctx, |ui| {
+            let all = [(Some(Page::Chart), ic::CHART_LINE_UP, "Chart"), (Some(Page::Watch), ic::LIST_BULLETS, "Watchlist"), (Some(Page::Market), ic::NEWSPAPER, "Market"), (None, ic::GEAR_SIX, "Settings")];
+            let w = ui.available_width() / all.len() as f32;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal(|ui| {
+                for (page, icon, name) in all {
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 43.0), Sense::click());
+                    let c = if page == Some(self.page) { pal.accent } else { pal.muted };
+                    ui.painter().text(pos2(r.center().x, r.top() + 14.0), Align2::CENTER_CENTER, icon, egui::FontId::proportional(21.0), c);
+                    ui.painter().text(pos2(r.center().x, r.top() + 34.0), Align2::CENTER_CENTER, name, egui::FontId::proportional(11.0), c);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+                    if resp.clicked() {
+                        match page {
+                            Some(p) => self.page = p,
+                            None => self.dialog = Some(Dialog::Settings),
+                        }
+                    }
+                }
+            });
+        });
+        match self.page {
+            Page::Chart => {
+                egui::TopBottomPanel::top("top").frame(bar(6, 5)).show(ctx, |ui| self.top_bar(ui));
+                if self.tools_open {
+                    egui::SidePanel::left("tools").frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| {
+                        egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.tool_bar(ui));
+                    });
+                }
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.charts(ui));
+            }
+            Page::Watch => {
+                egui::CentralPanel::default().frame(bar(8, 8)).show(ctx, |ui| self.watchlist(ui));
+            }
+            Page::Market => {
+                egui::CentralPanel::default().frame(bar(10, 8)).show(ctx, |ui| self.market_page(ui));
+            }
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -1273,12 +1514,40 @@ impl eframe::App for App {
 
         let pal = self.pal;
         let bar = |x: i8, y: i8| egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(x, y));
-        egui::TopBottomPanel::top("top").frame(bar(8, 5)).show(ctx, |ui| self.top_bar(ui));
-        egui::SidePanel::left("tools").frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| self.tool_bar(ui));
-        if self.store.settings.show_watchlist {
-            egui::SidePanel::right("watch").frame(bar(8, 6)).default_width(250.0).width_range(190.0..=420.0).show(ctx, |ui| self.watchlist(ui));
+        let (top, bottom) = platform::edges();
+        let edge = |h: f32| h / ctx.pixels_per_point();
+        if top > 0.0 {
+            egui::TopBottomPanel::top("edge-top").frame(bar(0, 0)).exact_height(edge(top)).show_separator_line(false).show(ctx, |_| {});
         }
-        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.charts(ui));
+        if bottom > 0.0 {
+            egui::TopBottomPanel::bottom("edge-bottom").frame(bar(0, 0)).exact_height(edge(bottom)).show_separator_line(false).show(ctx, |_| {});
+        }
+        let room = ctx.content_rect();
+        self.phone = room.width() < 640.0 || (cfg!(target_os = "android") && room.size().min_elem() < 560.0);
+        if self.phone {
+            self.phone_ui(ctx);
+        } else {
+            self.page = Page::Chart;
+            egui::TopBottomPanel::top("top").frame(bar(8, 5)).show(ctx, |ui| self.top_bar(ui));
+            if self.store.settings.market.show {
+                let height = self.store.settings.market.height;
+                let panel = egui::TopBottomPanel::bottom("market").frame(bar(8, 5)).resizable(true).default_height(height).height_range(110.0..=(room.height() * 0.6).max(120.0));
+                let r = panel.show(ctx, |ui| {
+                    self.market_bar(ui);
+                    self.market_row(ui);
+                });
+                self.store.settings.market.height = (r.response.rect.height() - 10.0).round();
+            }
+            egui::SidePanel::left("tools").frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| self.tool_bar(ui));
+            if self.store.settings.show_watchlist {
+                let least = crate::watch::least_width(&self.store.settings.watch);
+                let width = self.store.settings.watch_width.clamp(least, 620.0);
+                let panel = egui::SidePanel::right("watch").frame(bar(8, 6)).default_width(width).width_range(least..=620.0);
+                let r = panel.show(ctx, |ui| self.watchlist(ui)).response.rect;
+                self.store.settings.watch_width = (r.width() - 16.0).round();
+            }
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.charts(ui));
+        }
         self.dialogs(ctx);
         self.toasts(ctx);
 
@@ -1294,7 +1563,7 @@ impl eframe::App for App {
             self.save_if_changed(ctx);
         }
         // Enough to keep prices moving; the mouse and new data trigger their own repaints.
-        ctx.request_repaint_after_secs(2.0);
+        ctx.request_repaint_after_secs(1.0);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -1333,7 +1602,7 @@ mod tests {
             d.alert = true;
             w.charts[0].list().push(d);
         }
-        let q = |price| Quote { symbol: "GC=F".into(), price, prev: 0.0 };
+        let q = |price| Quote { symbol: "GC=F".into(), price, ..Default::default() };
         assert!(crossed(&mut w, &q(99.0), 95.0).is_empty());
         assert_eq!(crossed(&mut w, &q(101.0), 99.0), [100.0]);
         assert!(crossed(&mut w, &q(99.0), 101.0).is_empty());

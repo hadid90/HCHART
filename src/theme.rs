@@ -160,6 +160,11 @@ pub fn fonts(ctx: &egui::Context) {
             list.insert(at.min(list.len()), name.into());
         }
     }
+    #[cfg(target_os = "android")]
+    if let Ok(b) = std::fs::read("/system/fonts/Roboto-Regular.ttf") {
+        f.font_data.insert("roboto".into(), FontData::from_owned(b).into());
+        f.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "roboto".into());
+    }
     ctx.set_fonts(f);
 }
 

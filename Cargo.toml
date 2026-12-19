@@ -1,6 +1,6 @@
 [package]
 name = "hchart"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight native charting app"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [lib]
 name = "hchart"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "HChart"
@@ -20,11 +21,25 @@ uitest = []
 [dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts"] }
 egui-phosphor = { version = "0.11", default-features = false, features = ["regular", "fill"] }
-ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+base64 = "0.23"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["platform-verifier"] }
+rustls-platform-verifier = "0.7"
+rfd = { version = "0.15", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+jni = "0.21"
+webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
