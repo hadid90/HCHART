@@ -1,5 +1,6 @@
 //! HChart: a light, native charting app.
 pub mod app;
+pub mod backup;
 pub mod chart;
 pub mod data;
 pub mod drawings;

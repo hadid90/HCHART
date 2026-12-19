@@ -296,7 +296,10 @@ impl Indicator {
             *v = if v.is_finite() { v.clamp(n.2, n.3) } else { n.1 };
         }
         for (v, c) in self.choices.iter_mut().zip(d.choices) {
-            *v = (*v).min(c.1.len() - 1);
+            // A choice from a newer version is not here.
+            if *v >= c.1.len() {
+                *v = c.2;
+            }
         }
         self.pane = if self.pane.is_finite() { self.pane.clamp(0.06, 0.7) } else { 0.22 };
     }
@@ -896,6 +899,6 @@ mod tests {
         i.repair();
         assert_eq!(i.nums.len(), 7);
         assert_eq!(i.styles.len(), 11);
-        assert_eq!(i.choices[0], 2);
+        assert_eq!(i.choices[0], Kind::TrendCloud.def().choices[0].2);
     }
 }

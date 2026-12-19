@@ -19,6 +19,8 @@ Watchlists, layouts, drawings, saved charts and settings are all in `HChart-sett
 
 To move between a PC and a phone, use **Settings > Export**, send yourself the file, and use **Settings > Import** on the other one. Import replaces what is there and keeps a backup, `HChart-settings-before-import.json`. It is a copy, not a live sync.
 
+A newer HChart always opens files and backups from older versions. The first time a new version starts, it keeps the file as it was, for example as `HChart-settings-before-0.3.1.json`. An older HChart (0.3.1 or later) can also open a file from a newer one: it leaves out what it does not know, tells you, and keeps the complete file.
+
 ## What it does
 
 - **Charts**: candles, Heikin Ashi, bars, line and area, from 1 minute to 1 month, with a normal or logarithmic scale. Show 1, 2, 3, 4, 6, 8 or 16 charts at once.
@@ -104,6 +106,8 @@ The Android app is built by `.github/workflows/android.yml`, which also tries it
 
 `cargo run --features uitest` with `HCHART_SCRIPT` set to a script file replays mouse and keyboard input; see `src/uitest.rs`.
 
+For each new version, raise the number in `Cargo.toml` and run `cargo test -- --ignored make_backup`. This keeps a sample settings file of that version. The tests load the samples of every version and fail if anything is lost.
+
 ## Code
 
 | File | Contents |
@@ -117,6 +121,8 @@ The Android app is built by `.github/workflows/android.yml`, which also tries it
 | `src/hours.rs` | Market opening hours |
 | `src/glass.rs` | The glass window on Windows |
 | `src/store.rs` | The settings file |
+| `src/backup.rs` | Reading settings files of any version, and the rules for adding features |
+| `tests/backups/` | A full settings file from every version, which the tests must still load |
 | `src/platform.rs` | What differs between Windows and Android |
 | `src/theme.rs` | Themes |
 | `android/` | Android manifest, icons and the small Java part |

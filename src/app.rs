@@ -413,9 +413,13 @@ impl App {
                 Msg::Found(Ok(s)) => self.open_chart(s),
                 Msg::Found(Err(e)) => self.toast(ctx, e, 5.0),
                 Msg::Note(t) => self.toast(ctx, t, 6.0),
-                Msg::Import(r) => match r.and_then(|text| Store::parse(&text).map(|s| (text, s))) {
-                    Ok((text, s)) => {
-                        let about = format!("Replace everything in this app with the file? Watchlists in it: {}. Saved charts: {}.\nWhat you have now is kept in a backup file.", s.lists.len(), s.saved.len());
+                Msg::Import(r) => match r.and_then(|text| crate::backup::read(&text).map(|r| (text, r))) {
+                    Ok((text, r)) => {
+                        let s = &r.store;
+                        let mut about = format!("Replace everything in this app with the file? Watchlists in it: {}. Saved charts: {}.\nWhat you have now is kept in a backup file.", s.lists.len(), s.saved.len());
+                        if r.lost > 0 {
+                            about = format!("{}\n{about}", crate::store::left_out(&r));
+                        }
                         self.import = text;
                         self.dialog = Some(Dialog::Confirm { text: about, act: Confirm::Import });
                     }

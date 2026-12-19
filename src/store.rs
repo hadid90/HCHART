@@ -237,6 +237,8 @@ impl Default for Settings {
 pub struct Store {
     /// Files without a number come from before version 2.
     pub version: u32,
+    /// The app version that wrote the file.
+    pub app: String,
     pub settings: Settings,
     pub lists: Vec<Watchlist>,
     pub list: usize,
@@ -250,6 +252,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             version: 0,
+            app: String::new(),
             settings: Settings::default(),
             lists: vec![Watchlist::standard()],
             list: 0,
@@ -260,6 +263,9 @@ impl Default for Store {
     }
 }
 
+/// The number of the file format. See the rules in `backup.rs`.
+const VERSION: u32 = 2;
+const APP: &str = env!("CARGO_PKG_VERSION");
 const FILE: &str = "HChart-settings.json";
 
 /// The folder of the data file: next to the app, so that both can be moved together.
@@ -297,6 +303,16 @@ pub fn path() -> PathBuf {
     dir().join(FILE)
 }
 
+/// What to tell when a file has things that this version cannot use.
+pub fn left_out(r: &crate::backup::Read) -> String {
+    let n = if r.lost == 1 { "1 thing".to_string() } else { format!("{} things", r.lost) };
+    if crate::backup::newer(&r.from, APP) {
+        format!("This file comes from HChart {}, which is newer than this one. {n} in it cannot be used here until you update HChart.", r.from)
+    } else {
+        format!("{n} in this file could not be read and will be left out.")
+    }
+}
+
 impl Store {
     pub fn load() -> (Self, Option<String>) {
         let fresh = || {
@@ -309,8 +325,20 @@ impl Store {
         let old = old_dir().join("hchart.json");
         let from = if path.exists() || std::env::var_os("HCHART_DATA").is_some() { &path } else { &old };
         let Ok(text) = std::fs::read_to_string(from) else { return (fresh(), None) };
-        match Self::parse(&text) {
-            Ok(s) => (s, None),
+        match crate::backup::read(&text) {
+            Ok(r) => {
+                if r.lost > 0 {
+                    let bak = dir().join(format!("HChart-settings-complete-{}.json", chrono::Utc::now().timestamp()));
+                    let _ = std::fs::create_dir_all(dir()).and_then(|()| std::fs::copy(from, &bak));
+                    let text = format!("{} The complete file is kept as {}", left_out(&r), bak.display());
+                    return (r.store, Some(text));
+                }
+                // The first start of another version: keep the file as it was.
+                if r.from != APP {
+                    let _ = std::fs::create_dir_all(dir()).and_then(|()| std::fs::copy(from, dir().join(format!("HChart-settings-before-{APP}.json"))));
+                }
+                (r.store, None)
+            }
             Err(e) => {
                 // Never overwrite a file we could not read.
                 let bak = dir().join(format!("HChart-unreadable-{}.json", chrono::Utc::now().timestamp()));
@@ -320,19 +348,14 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn parse(text: &str) -> Result<Self, String> {
-        let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-        if v.get("settings").is_none() && v.get("lists").is_none() {
-            return Err("this is not an HChart settings file".into());
-        }
-        let mut s: Self = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        s.repair();
-        Ok(s)
+        crate::backup::read(text).map(|r| r.store)
     }
 
     /// Replace everything with another device's data, except what only fits this screen.
     pub fn import(&mut self, text: &str) -> Result<(), String> {
-        let mut new = Self::parse(text)?;
+        let mut new = crate::backup::read(text)?.store;
         let s = &self.settings;
         (new.settings.size, new.settings.maximized, new.settings.on_top) = (s.size, s.maximized, s.on_top);
         (new.settings.watch_width, new.settings.market.height) = (s.watch_width, s.market.height);
@@ -352,8 +375,9 @@ impl Store {
                     self.lists[0].items.push(new);
                 }
             }
-            self.version = 2;
         }
+        self.version = VERSION;
+        self.app = APP.into();
         self.list = self.list.min(self.lists.len() - 1);
         self.work.repair();
         for s in &mut self.saved {
