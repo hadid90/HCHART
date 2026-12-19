@@ -1,6 +1,6 @@
 //! Replays a script of mouse and keyboard input inside the app, for UI tests.
 //! Run with `cargo run --features uitest` and HCHART_SCRIPT set to a file. One command per line:
-//! wait MS | move X Y | down | up | click X Y | dbl X Y | rclick X Y | drag X1 Y1 X2 Y2 | wheel DY
+//! wait MS | move X Y | down | up | click X Y | tap X Y | dbl X Y | rclick X Y | drag X1 Y1 X2 Y2 | wheel DY
 //! hold shift|ctrl|none | key NAME [alt|ctrl|shift...] | text WORDS | shot FILE | quit
 use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2};
 use std::collections::VecDeque;
@@ -9,6 +9,7 @@ enum Act {
     Wait(f64),
     Move(Pos2),
     Button(PointerButton, bool),
+    Tap(Pos2),
     Wheel(f32),
     Key(Key, Modifiers),
     Text(String),
@@ -48,6 +49,10 @@ impl Script {
                         q.push_back(Act::Button(b, true));
                         q.push_back(Act::Button(b, false));
                     }
+                    q.push_back(Act::Wait(0.15));
+                }
+                "tap" => {
+                    q.push_back(Act::Tap(pos2(n[0], n[1])));
                     q.push_back(Act::Wait(0.15));
                 }
                 "drag" => {
@@ -110,6 +115,15 @@ impl Script {
                 raw.events.push(Event::PointerMoved(p));
             }
             Act::Button(button, pressed) => raw.events.push(Event::PointerButton { pos: self.at, button, pressed, modifiers }),
+            // A finger that comes and goes within one frame.
+            Act::Tap(pos) => {
+                let button = PointerButton::Primary;
+                raw.events.push(Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    raw.events.push(Event::PointerButton { pos, button, pressed, modifiers });
+                }
+                raw.events.push(Event::PointerGone);
+            }
             Act::Wheel(y) => raw.events.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, y), modifiers }),
             Act::Key(key, modifiers) => {
                 raw.modifiers = modifiers;

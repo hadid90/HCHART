@@ -778,12 +778,14 @@ impl App {
         // Typing a name starts a symbol search, as on TradingView.
         let typed = ctx.input(|i| {
             let plain = !i.modifiers.alt && !i.modifiers.command;
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Text(t) if plain && t.chars().all(char::is_alphanumeric) => Some(t.clone()),
+            let all = i.events.iter().filter_map(|e| match e {
+                egui::Event::Text(t) if plain && t.chars().all(char::is_alphanumeric) => Some(t.as_str()),
                 _ => None,
-            })
+            });
+            all.collect::<String>()
         });
-        if let Some(t) = typed {
+        if !typed.is_empty() {
+            let t = typed;
             self.open_search(Pick::Symbol, t);
         }
     }

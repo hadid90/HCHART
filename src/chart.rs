@@ -709,7 +709,7 @@ fn distance_text(v: &View, a: (f64, f64), b: (f64, f64), sym: &str) -> Vec<Strin
 /// The measure tool. Returns true when it used the mouse. Like on TradingView: Shift + click starts,
 /// the next click fixes the end, and one more takes it away. Dragging works as well.
 fn take_measure(v: &View, rt: &mut ChartRt, env: &mut Env, resp: &egui::Response, i: &DrawInput) -> bool {
-    let press = resp.is_pointer_button_down_on() && i.pressed;
+    let press = i.pressed && (resp.is_pointer_button_down_on() || resp.clicked());
     let in_hand = *env.tool == Some(Tool::Measure);
     if !env.active && !press {
         rt.measure = None;
@@ -852,7 +852,8 @@ struct DrawInput {
 }
 
 fn handle_drawings(ui: &Ui, v: &View, st: &mut ChartState, rt: &mut ChartRt, env: &mut Env, resp: &egui::Response, i: DrawInput) {
-    let on_main = resp.is_pointer_button_down_on() && i.pressed;
+    // A quick tap can begin and end within one frame.
+    let on_main = i.pressed && (resp.is_pointer_button_down_on() || resp.clicked());
     if !i.down {
         if let Some(Drag::Move { moved: false, .. }) = rt.drag {
             rt.undo.pop(); // nothing changed, so there is nothing to undo
