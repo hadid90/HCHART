@@ -3,6 +3,14 @@
 mkdir -p shots
 APP=io.github.hadid90.hchart
 shot() { adb exec-out screencap -p > "shots/$1.png"; }
+# Taps something in Android's own screens by its text.
+tap_text() {
+  adb shell uiautomator dump /sdcard/ui.xml > /dev/null
+  adb shell cat /sdcard/ui.xml > shots/ui.xml
+  at=$(grep -oiE "text=\"$1\"[^>]*bounds=\"[^\"]*\"" shots/ui.xml | head -1 | grep -oE '[0-9]+,[0-9]+' | tr ',\n' '  ')
+  echo "$1: $at"
+  [ -n "$at" ] && set -- $at && tap $((($1 + $3) / 2)) $((($2 + $4) / 2)) 3
+}
 tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
 adb root
 adb wait-for-device
@@ -33,31 +41,42 @@ sleep 1
 shot 2-drawing
 tap 400 2240 6      # watchlist
 shot 3-watchlist
-tap 890 190 3       # add a symbol
+tap 945 181 3       # add a symbol
 adb shell input text "apple"
 sleep 4
 shot 4-search
+tap 300 752 2       # add the first result
+adb shell input keyevent KEYCODE_BACK
+sleep 1
 adb shell input keyevent KEYCODE_BACK
 sleep 1
 shot 5-after-back
-adb shell am start -n $APP/.MainActivity
-tap 670 2240 8      # market
+tap 670 2206 8      # market
 shot 6-market
 adb shell input swipe 500 1900 500 500 300
 sleep 2
-shot 7-market-lower
-tap 940 2240 2      # settings
-shot 8-settings
+tap 940 2206 2      # settings
+tap 161 1555 4      # export
+shot 7-export
+tap_text SAVE
+shot 8-exported
+tap 401 1555 4      # import
+tap_text HChart-settings.json
+shot 9-import
+adb shell input keyevent KEYCODE_BACK
+sleep 1
+adb shell input keyevent KEYCODE_BACK   # from the market page to the chart
+sleep 1
 adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
 sleep 4
-shot 9-sideways
+shot sideways
 adb shell settings put system user_rotation 0
 sleep 3
 adb shell input keyevent KEYCODE_HOME
 sleep 2
 adb shell am start -n $APP/.MainActivity
-sleep 5
+sleep 4
 shot 10-back-again
 adb shell pidof $APP > shots/pid.txt || echo "NOT RUNNING" > shots/pid.txt
 cat shots/pid.txt

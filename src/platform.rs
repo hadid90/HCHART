@@ -51,10 +51,13 @@ mod imp {
     /// Match the system bars to the theme.
     pub fn bars(_dark: bool) {}
 
-    /// Space taken by system bars at the top and bottom, in pixels.
-    pub fn edges() -> (f32, f32) {
-        (0.0, 0.0)
+    /// Space taken by system bars at the left, top, right and bottom, in pixels.
+    pub fn edges() -> [f32; 4] {
+        [0.0; 4]
     }
+
+    /// The Back button with nothing left to close.
+    pub fn leave() {}
 }
 
 #[cfg(target_os = "android")]
@@ -77,14 +80,18 @@ mod imp {
         APP.get().and_then(|a| a.internal_data_path()).unwrap_or_else(|| ".".into())
     }
 
-    pub fn edges() -> (f32, f32) {
-        let Some(app) = APP.get() else { return (0.0, 0.0) };
+    pub fn edges() -> [f32; 4] {
+        let Some(app) = APP.get() else { return [0.0; 4] };
         let r = app.content_rect();
-        let h = app.native_window().map_or(0, |w| w.height());
-        if r.bottom <= r.top || h == 0 {
-            return (0.0, 0.0);
+        let (w, h) = app.native_window().map_or((0, 0), |w| (w.width(), w.height()));
+        if r.bottom <= r.top || r.right <= r.left || w == 0 || h == 0 {
+            return [0.0; 4];
         }
-        (r.top.max(0) as f32, (h - r.bottom).max(0) as f32)
+        [r.left, r.top, w - r.right, h - r.bottom].map(|x| x.max(0) as f32)
+    }
+
+    pub fn leave() {
+        let _ = java(|env, a| env.call_method(a, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)]).map(|_| ()));
     }
 
     /// Call a method of MainActivity.java.

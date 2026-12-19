@@ -567,7 +567,23 @@ impl App {
     // ---- keyboard ----
 
     fn keys(&mut self, ctx: &egui::Context) {
-        let esc = ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack));
+        let back = ctx.input(|i| i.key_pressed(Key::BrowserBack));
+        let esc = back || ctx.input(|i| i.key_pressed(Key::Escape));
+        if back && Popup::is_any_open(ctx) {
+            Popup::close_all(ctx);
+            return;
+        }
+        if back && self.phone && self.dialog.is_none() && self.tool.is_none() {
+            // Like other phone apps: one step back, and out of the app from the chart.
+            if self.page != Page::Chart {
+                self.page = Page::Chart;
+            } else if self.tools_open {
+                self.tools_open = false;
+            } else {
+                platform::leave();
+            }
+            return;
+        }
         if self.dialog.is_some() {
             if esc && !Popup::is_any_open(ctx) {
                 self.dialog = None;
@@ -1473,7 +1489,10 @@ impl App {
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
                     if resp.clicked() {
                         match page {
-                            Some(p) => self.page = p,
+                            Some(p) => {
+                                self.page = p;
+                                self.dialog = None;
+                            }
                             None => self.dialog = Some(Dialog::Settings),
                         }
                     }
@@ -1518,13 +1537,18 @@ impl eframe::App for App {
 
         let pal = self.pal;
         let bar = |x: i8, y: i8| egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(x, y));
-        let (top, bottom) = platform::edges();
-        let edge = |h: f32| h / ctx.pixels_per_point();
+        let [left, top, right, bottom] = platform::edges().map(|x| x / ctx.pixels_per_point());
         if top > 0.0 {
-            egui::TopBottomPanel::top("edge-top").frame(bar(0, 0)).exact_height(edge(top)).show_separator_line(false).show(ctx, |_| {});
+            egui::TopBottomPanel::top("edge-top").frame(bar(0, 0)).exact_height(top).show_separator_line(false).show(ctx, |_| {});
         }
         if bottom > 0.0 {
-            egui::TopBottomPanel::bottom("edge-bottom").frame(bar(0, 0)).exact_height(edge(bottom)).show_separator_line(false).show(ctx, |_| {});
+            egui::TopBottomPanel::bottom("edge-bottom").frame(bar(0, 0)).exact_height(bottom).show_separator_line(false).show(ctx, |_| {});
+        }
+        if left > 0.0 {
+            egui::SidePanel::left("edge-left").frame(bar(0, 0)).exact_width(left).resizable(false).show_separator_line(false).show(ctx, |_| {});
+        }
+        if right > 0.0 {
+            egui::SidePanel::right("edge-right").frame(bar(0, 0)).exact_width(right).resizable(false).show_separator_line(false).show(ctx, |_| {});
         }
         let room = ctx.content_rect();
         self.phone = room.width() < 640.0 || (cfg!(target_os = "android") && room.size().min_elem() < 560.0);
