@@ -22,33 +22,49 @@ To move between a PC and a phone, use **Settings > Export**, send yourself the f
 ## What it does
 
 - **Charts**: candles, Heikin Ashi, bars, line and area, from 1 minute to 1 month, with a normal or logarithmic scale. Show 1, 2, 3, 4, 6, 8 or 16 charts at once.
-- **Drawing**: trend line, ray, extended line, horizontal and vertical line, rectangle, triangle, brush and Fibonacci retracement. Click a drawing to change its color, thickness, line style or fill, or to lock, copy or delete it. A magnet snaps to open, high, low and close. Undo and redo work.
+- **Drawing**: trend line, ray, extended line, horizontal and vertical line, rectangle, triangle, brush, Fibonacci retracement and text. Click a drawing to change its color, thickness, line style or fill, or to lock, copy or delete it. A magnet snaps to open, high, low and close. Undo and redo work.
+- **Text**: click the chart and type. Set the size, color, bold, italic, underline, strikethrough, alignment, background and border. Double-click to change the words.
+- **Measure**: hold Shift and click, move, and click again to see the price change, percent, bars, time and volume between two points. The next click clears it.
+- **Several charts at once**: pick charts with **Select charts** or Ctrl + click. Indicators, timeframe, chart style and scale then change on all of them.
+- **Market hours**: each chart says whether its market is open and when it opens next, in your own time. The watchlist shows it as a small dot.
 - **Price alerts**: click a horizontal line and switch on its bell. It rings once when the price crosses, while the app is open.
-- **Indicators**: Trend Cloud, SMA, EMA, SMMA, Bollinger Bands, VWAP, Volume, RSI, MACD, Stochastic and ATR. Each has a show/hide eye, a settings gear and a remove button on the chart. The eye in the top bar hides all of them at once.
+- **Indicators**: Trend Cloud, RSI Divergence, SMA, EMA, SMMA, Bollinger Bands, VWAP, Volume, RSI, MACD, Stochastic and ATR. Each has a show/hide eye, a settings gear and a remove button on the chart. The eye in the top bar hides all of them at once.
 - **Compare** another symbol on the same chart, and mark every **Fed** rate decision.
 - **Watchlists**: as many as you like. Choose the columns (last, change, change %, volume, extended hours), sort by any of them, show logos, symbols or names, and group by your own sections, currency, type, sector or exchange. Drag to reorder.
 - **Market overview**: crypto fear & greed with the VIX, market news, economic events, trending coins, and the top gainers and losers of the day for coins and stocks. Click any of them to open its chart. Each panel can be hidden.
 - **Special charts**: TOTAL3 (crypto market cap without BTC and ETH), BTC dominance, the Fed funds rate, and gold per gram in dollars, euros, pounds, lira, riyals, dirhams, Egyptian pounds and rupees. Search for "gold gram".
 - **Saved charts** keep the layout, indicators and drawings.
 - **Themes**: light, dark or system, with a choice of colors or the Windows accent color.
+- **Glass window** (Windows 11): the colors behind the window shine through. Set how much, or switch it off, in Settings. The pin in the title bar keeps the window on top of others.
 
 ## Trend Cloud
 
-A trend indicator made of four smoothed moving averages (21, 50, 100 and 200; the 100 is off at first).
+A trend indicator made of four moving averages (21, 50, 100 and 200; the 100 is off at first). Each can be smoothed, simple, exponential, Hull or weighted, with its own timeframe, color and width, and you choose the price it uses.
 
 - The small cloud between averages 1 and 2 is green while the faster one is on top, and red otherwise.
 - The large cloud fills the space between average 4 and the price.
 - Triangles mark engulfing candles and diamonds mark 3-line strikes. Both have a strict option and an optional alert when the bar closes.
 - Optional: stop, break-even and target prices based on ATR, and shading for the Sydney, Tokyo, London and New York sessions.
 
-These are descriptions of past prices, not trading advice.
+## RSI Divergence
+
+The RSI (14) with its own slow average, in a separate pane.
+
+- The line is green while the RSI rises, orange while it turns and red while it falls.
+- Dots mark where the RSI crosses its average: green at the bottom for up, red at the top for down.
+- Lines and labels mark where price and RSI disagree. "Bull" is a lower low in price with a higher low in the RSI, and "Bear" is the opposite at the highs. "H Bull" and "H Bear" are the hidden kind, which goes with the trend.
+- A label appears five bars after the turn it belongs to, because a turn is only known then.
+
+Both indicators describe past prices. They are not trading advice.
 
 ## Shortcuts
 
 | Keys | Action |
 | --- | --- |
 | Start typing | Search for a symbol |
-| Alt+T, R, H, V, F, B | Trend line, ray, horizontal line, vertical line, Fibonacci, brush |
+| Shift + click | Measure |
+| Ctrl + click on a chart | Select several charts |
+| Alt+T, R, H, V, F, B, N, M | Trend line, ray, horizontal line, vertical line, Fibonacci, brush, text, measure |
 | Shift while drawing | Keep the line level |
 | Esc or right click | Put the tool away |
 | Delete | Delete the selected drawing |
@@ -98,6 +114,8 @@ The Android app is built by `.github/workflows/android.yml`, which also tries it
 | `src/drawings.rs` | Drawing tools |
 | `src/indicators.rs` | Indicator settings and maths |
 | `src/data.rs`, `src/live.rs` | Data sources, live streams |
+| `src/hours.rs` | Market opening hours |
+| `src/glass.rs` | The glass window on Windows |
 | `src/store.rs` | The settings file |
 | `src/platform.rs` | What differs between Windows and Android |
 | `src/theme.rs` | Themes |

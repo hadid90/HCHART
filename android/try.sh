@@ -44,13 +44,18 @@ tap 700 1800 1
 adb shell input swipe 650 1050 650 1250 600   # move the trend line
 sleep 1
 shot 2-moved
-tap 60 1129         # text
+tap 60 1229         # text
 tap 500 700 2
 adb shell input text "Hello"
 sleep 1
 shot 2-text
 tap 800 1500 1
 shot 2-text-done
+tap 60 1318 1       # measure
+adb shell input swipe 400 1300 800 900 600
+sleep 1
+shot 2-measure
+tap 500 1700 1
 tap 400 2240 6      # watchlist
 shot 3-watchlist
 tap 945 181 3       # add a symbol
