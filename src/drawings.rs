@@ -14,10 +14,13 @@ pub enum Tool {
     Triangle,
     Brush,
     Fib,
+    Text,
+    /// Never saved: it shows a distance and then goes away.
+    Measure,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [Tool::Trend, Tool::Ray, Tool::Extended, Tool::HLine, Tool::VLine, Tool::Rect, Tool::Triangle, Tool::Brush, Tool::Fib];
+    pub const ALL: [Tool; 11] = [Tool::Trend, Tool::Ray, Tool::Extended, Tool::HLine, Tool::VLine, Tool::Rect, Tool::Triangle, Tool::Brush, Tool::Fib, Tool::Text, Tool::Measure];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -30,6 +33,8 @@ impl Tool {
             Tool::Triangle => "Triangle",
             Tool::Brush => "Brush",
             Tool::Fib => "Fibonacci retracement",
+            Tool::Text => "Text",
+            Tool::Measure => "Measure",
         }
     }
 
@@ -42,6 +47,8 @@ impl Tool {
             Tool::Fib => (Key::F, "Alt+F"),
             Tool::Ray => (Key::R, "Alt+R"),
             Tool::Brush => (Key::B, "Alt+B"),
+            Tool::Text => (Key::N, "Alt+N"),
+            Tool::Measure => (Key::M, "Shift + click, or Alt+M"),
             _ => return None,
         })
     }
@@ -49,7 +56,7 @@ impl Tool {
     /// Points needed; the brush takes as many as the stroke has.
     pub fn points(self) -> usize {
         match self {
-            Tool::HLine | Tool::VLine => 1,
+            Tool::HLine | Tool::VLine | Tool::Text => 1,
             Tool::Triangle => 3,
             Tool::Brush => usize::MAX,
             _ => 2,
@@ -76,6 +83,73 @@ impl Default for Look {
     }
 }
 
+/// Words on the chart and how they look. The colour comes from `Look`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Note {
+    pub text: String,
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    /// 0 left, 1 centre, 2 right
+    pub align: u8,
+    pub back: Option<[u8; 4]>,
+    pub border: bool,
+}
+
+impl Default for Note {
+    fn default() -> Self {
+        Self { text: String::new(), size: 16.0, bold: false, italic: false, underline: false, strike: false, align: 0, back: None, border: false }
+    }
+}
+
+impl Note {
+    fn plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn format(&self, col: Color32) -> egui::TextFormat {
+        let line = |on: bool| if on { Stroke::new((self.size / 14.0).max(1.0), col) } else { Stroke::NONE };
+        egui::TextFormat {
+            font_id: FontId::new(self.size, if self.bold { crate::theme::bold_family() } else { egui::FontFamily::Proportional }),
+            color: col,
+            italics: self.italic,
+            underline: line(self.underline),
+            strikethrough: line(self.strike),
+            ..Default::default()
+        }
+    }
+
+    pub fn job(&self, text: &str, col: Color32) -> egui::text::LayoutJob {
+        let mut j = egui::text::LayoutJob::single_section(text.into(), self.format(col));
+        j.halign = [egui::Align::LEFT, egui::Align::Center, egui::Align::RIGHT][self.align.min(2) as usize];
+        j
+    }
+
+    /// Paint with the top left corner at `at`; returns the space taken.
+    pub fn paint(&self, p: &Painter, at: Pos2, col: Color32) -> Rect {
+        let g = p.layout_job(self.job(&self.text, col));
+        // Centred and right-aligned lines are laid out around zero.
+        let text = at + PAD - g.rect.min.to_vec2();
+        let b = Rect::from_min_size(at, g.rect.size() + PAD * 2.0);
+        if let Some(c) = self.back {
+            p.rect_filled(b, 4.0, rgba(c));
+        }
+        if self.border {
+            p.rect_stroke(b, 4.0, Stroke::new(1.0_f32, col), egui::StrokeKind::Inside);
+        }
+        if self.bold && !crate::theme::REAL_BOLD.load(std::sync::atomic::Ordering::Relaxed) {
+            p.galley(text + vec2(self.size * 0.035, 0.0), g.clone(), col);
+        }
+        p.galley(text, g, col);
+        b
+    }
+}
+
+pub const PAD: egui::Vec2 = vec2(6.0, 3.0);
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Drawing {
     pub id: u64,
@@ -86,6 +160,8 @@ pub struct Drawing {
     pub locked: bool,
     #[serde(default)]
     pub alert: bool,
+    #[serde(default, skip_serializing_if = "Note::plain")]
+    pub note: Note,
 }
 
 const FIB: [(f64, [u8; 3]); 9] = [
@@ -102,6 +178,10 @@ const FIB: [(f64, [u8; 3]); 9] = [
 
 pub fn rgba(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+pub fn opaque(c: [u8; 4]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
 }
 
 /// Stretch the line a-b to the edges of `r`, forwards only or both ways.
@@ -146,7 +226,7 @@ pub fn stroke_path(p: &Painter, pts: &[Pos2], s: Stroke, dash: u8) {
 impl Drawing {
     pub fn new(tool: Tool, look: Look, at: (f64, f64)) -> Self {
         let n = if tool.points() == 1 || tool == Tool::Brush { 1 } else { 2 };
-        Self { id: 0, tool, pts: vec![at; n], look, locked: false, alert: false }
+        Self { id: 0, tool, pts: vec![at; n], look, locked: false, alert: false, note: Note::default() }
     }
 
     /// The straight pieces that make up the outline, in screen space.
@@ -169,6 +249,7 @@ impl Drawing {
             }
             Tool::Brush => s.windows(2).map(|w| [w[0], w[1]]).collect(),
             Tool::Fib => vec![[a, b]],
+            Tool::Text | Tool::Measure => vec![],
         }
     }
 
@@ -241,7 +322,7 @@ impl Drawing {
         }
         if active {
             for h in self.handles(s, r) {
-                p.circle(h, 5.0, bg, Stroke::new(1.5_f32, if self.look.color[3] < 80 { Color32::GRAY } else { col.to_opaque() }));
+                p.circle(h, 5.0, bg, Stroke::new(1.5_f32, if self.look.color[3] < 80 { Color32::GRAY } else { opaque(self.look.color) }));
             }
         }
     }
@@ -342,7 +423,43 @@ pub fn icon(p: &Painter, tool: Tool, r: Rect, col: Color32) {
             dot(bl);
             dot(tr);
         }
+        Tool::Text => {
+            p.text(r.center(), Align2::CENTER_CENTER, egui_phosphor::regular::TEXT_T, FontId::proportional(18.0), col);
+        }
+        Tool::Measure => {
+            p.text(r.center(), Align2::CENTER_CENTER, egui_phosphor::regular::RULER, FontId::proportional(18.0), col);
+        }
     }
+}
+
+/// Distance between two points of a chart: a shaded box with arrows and the numbers.
+pub fn paint_measure(p: &Painter, a: Pos2, b: Pos2, r: Rect, up: bool, lines: &[String]) {
+    let c = if up { Color32::from_rgb(41, 98, 255) } else { Color32::from_rgb(242, 54, 69) };
+    let q = Rect::from_two_pos(a, b);
+    p.rect_filled(q, 0.0, c.gamma_multiply(0.2));
+    let st = Stroke::new(1.3_f32, c);
+    let arrow = |from: Pos2, to: Pos2| {
+        p.line_segment([from, to], st);
+        let d = to - from;
+        if d.length() > 12.0 {
+            let (u, n) = (d.normalized() * 6.0, d.normalized().rot90() * 4.0);
+            p.add(Shape::line(vec![to - u + n, to, to - u - n], st));
+        }
+    };
+    arrow(pos2(q.center().x, a.y), pos2(q.center().x, b.y));
+    arrow(pos2(a.x, q.center().y), pos2(b.x, q.center().y));
+    let mut j = egui::text::LayoutJob::simple(lines.join("\n"), FontId::proportional(12.5), Color32::WHITE, f32::INFINITY);
+    j.halign = egui::Align::Center;
+    let g = p.layout_job(j);
+    let size = g.rect.size() + vec2(20.0, 12.0);
+    // Beyond the second point, and always inside the chart.
+    let y = if up { q.top() - size.y - 6.0 } else { q.bottom() + 6.0 };
+    let min = pos2(
+        (q.center().x - size.x / 2.0).min(r.right() - size.x - 4.0).max(r.left() + 4.0),
+        y.min(r.bottom() - size.y - 4.0).max(r.top() + 4.0),
+    );
+    p.rect_filled(Rect::from_min_size(min, size), 6.0, c);
+    p.galley(min + vec2(10.0, 6.0) - g.rect.min.to_vec2(), g, Color32::WHITE);
 }
 
 #[cfg(test)]

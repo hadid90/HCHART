@@ -3,6 +3,9 @@ pub mod app;
 pub mod chart;
 pub mod data;
 pub mod drawings;
+#[cfg(windows)]
+pub mod glass;
+pub mod hours;
 pub mod indicators;
 pub mod live;
 pub mod market;
@@ -42,7 +45,11 @@ pub fn run() -> eframe::Result {
         .with_icon(icon)
         .with_inner_size(size)
         .with_min_inner_size([360.0, 450.0])
-        .with_maximized(s.maximized);
+        .with_maximized(s.maximized)
+        // The app draws its own title bar, and its background may let the desktop through.
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_window_level(if s.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
     let options = eframe::NativeOptions { viewport: window, ..Default::default() };
     eframe::run_native("HChart", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, store, warning)))))
 }

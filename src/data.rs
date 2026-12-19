@@ -56,6 +56,14 @@ pub struct Info {
     pub currency: String,
     pub kind: String,
     pub exchange: String,
+    /// The exchange's time zone and its distance from UTC in seconds.
+    pub zone: String,
+    pub offset: i64,
+    /// The latest trading day: before, during and after the main hours.
+    pub pre: (i64, i64),
+    pub regular: (i64, i64),
+    pub post: (i64, i64),
+    pub extended: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -369,7 +377,11 @@ fn parse_meta(symbol: &str, m: &Value) -> Option<(Quote, Option<Info>)> {
         "CCY" => "Currency market",
         x => x,
     };
-    let info = Info { currency: m["currency"].as_str().unwrap_or("").into(), kind: kind.into(), exchange: exchange.into() };
+    let part = |p: &str| {
+        let p = &m["currentTradingPeriod"][p];
+        (p["start"].as_i64().unwrap_or(0), p["end"].as_i64().unwrap_or(0))
+    };
+    let info = Info { currency: m["currency"].as_str().unwrap_or("").into(), kind: kind.into(), exchange: exchange.into(), zone: m["exchangeTimezoneName"].as_str().unwrap_or("").into(), offset: m["gmtoffset"].as_i64().unwrap_or(0), pre: part("pre"), regular: part("regular"), post: part("post"), extended: m["hasPrePostMarketData"] == true };
     Some((q, Some(info)))
 }
 

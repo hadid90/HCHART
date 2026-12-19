@@ -233,6 +233,39 @@ fn paint_trend(p: &Painter, v: &View, vals: &[f64], up: &[bool], width: f32, c: 
     }
 }
 
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+}
+
+/// A line that changes colour along the way; `c` is [falling, turning, rising].
+fn paint_heat(p: &Painter, v: &View, vals: &[f64], heat: &[f32], width: f32, c: [Color32; 3]) {
+    let shade = |t: f32| {
+        // A few steps are enough, and let neighbours with one colour share a line.
+        let t = (t * 10.0).round() / 10.0;
+        if t < 0.5 { mix(c[0], c[1], t * 2.0) } else { mix(c[1], c[2], t * 2.0 - 1.0) }
+    };
+    let mut run: Vec<Pos2> = vec![];
+    let mut col = c[1];
+    for i in v.visible() {
+        if !vals[i].is_finite() {
+            continue;
+        }
+        let now = shade(heat[i]);
+        if now != col {
+            if run.len() > 1 {
+                p.add(Shape::line(run.clone(), Stroke::new(width, col)));
+            }
+            run = run.last().copied().into_iter().collect();
+            col = now;
+        }
+        run.push(pos2(v.x(i as f64), v.y(vals[i])));
+    }
+    if run.len() > 1 {
+        p.add(Shape::line(run, Stroke::new(width, col)));
+    }
+}
+
 /// Area between two lines; `c` is [a on top, b on top].
 fn paint_fill(p: &Painter, v: &View, a: &[f64], b: &[f64], c: [Color32; 2]) {
     let mut m = Mesh::default();
@@ -392,6 +425,38 @@ pub fn paint_plots(p: &Painter, v: &View, ind: &Indicator, o: &Computed, front: 
                 Some((up, a, b)) => paint_trend(p, v, vals, up, ind.styles[*style].width, [col(*a), col(*b)]),
                 None => paint_series(p, v, vals, Stroke::new(ind.styles[*style].width, col(*style))),
             },
+            Plot::Heat { v: vals, heat, style, colors } if front && ind.styles[*style].visible => {
+                paint_heat(p, v, vals, heat, ind.styles[*style].width, colors.map(col));
+            }
+            Plot::Dots { d, up, down } if !front => {
+                let vis = v.visible();
+                let a = d.partition_point(|k| k.0 < vis.start);
+                for (i, rise) in d[a..].iter().take_while(|k| k.0 < vis.end) {
+                    let s = if *rise { *up } else { *down };
+                    if ind.styles[s].visible {
+                        p.circle_filled(pos2(v.x(*i as f64), v.y(if *rise { 0.0 } else { 100.0 })), 1.6, col(s));
+                    }
+                }
+            }
+            Plot::Links { l, up, down } if front => {
+                let vis = v.visible();
+                for k in l.iter().filter(|k| k.b.0 >= vis.start && k.a.0 < vis.end) {
+                    let s = if k.up { *up } else { *down };
+                    if !ind.styles[s].visible {
+                        continue;
+                    }
+                    let at = |q: (usize, f64)| pos2(v.x(q.0 as f64), v.y(q.1));
+                    let (a, b) = (at(k.a), at(k.b));
+                    p.line_segment([a, b], Stroke::new(ind.styles[s].width, if k.hidden { col(s).gamma_multiply(0.55) } else { col(s) }));
+                    // Labels only where there is room for them.
+                    if v.sp * 20.0 > 34.0 && v.r.height() > 75.0 {
+                        let c = col(s).to_opaque();
+                        let (y, align) = if k.up { (b.y + 5.0, Align2::CENTER_TOP) } else { (b.y - 5.0, Align2::CENTER_BOTTOM) };
+                        let y = if k.up { y.min(v.r.bottom() - 17.0) } else { y.max(v.r.top() + 17.0) };
+                        tag(p, pos2(b.x, y), align, k.label().into(), c, Color32::WHITE);
+                    }
+                }
+            }
             Plot::Fill { a, b, up, down, alpha } if !front => {
                 let c = [*up, *down].map(|i| {
                     let mut c = ind.styles[i].color;
@@ -478,7 +543,7 @@ pub fn paint_risk(p: &Painter, r: Rect, ind: &Indicator, atr: Option<f64>, last:
         ("Stop", fmt(c.c - s), fmt(c.c + s), dn),
     ];
     let b = Rect::from_min_size(r.right_bottom() - vec2(262.0, 98.0), vec2(252.0, 88.0));
-    p.rect(b, 6.0, pal.panel, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    p.rect(b, 6.0, pal.solid, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     for (k, (a, l, s, col)) in rows.into_iter().enumerate() {
         let y = b.top() + 13.0 + k as f32 * 20.5;
         let f = FontId::proportional(12.0);

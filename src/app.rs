@@ -2,7 +2,8 @@
 use crate::chart::{data_tf, show, ChartRt, ChartState, ChartStyle, Compare, Env, Series, SeriesMap};
 use crate::data::{builtin_symbols, Coin, Feed, FedMove, Info, Msg, Quote, Tick};
 use crate::drawings::{self, Tool};
-use crate::indicators::{Indicator, Kind};
+use crate::indicators::{tc, Indicator, Kind};
+use crate::hours;
 use crate::model::*;
 use crate::market::Market;
 use crate::platform;
@@ -111,6 +112,12 @@ pub struct App {
     pub(crate) phone: bool,
     page: Page,
     tools_open: bool,
+    /// Charts that change together; only counts with two or more.
+    picked: BTreeSet<usize>,
+    #[cfg(windows)]
+    glass: Option<crate::glass::Glass>,
+    /// Whether the desktop shows through the window.
+    clear: bool,
     #[cfg(feature = "uitest")]
     script: crate::uitest::Script,
 }
@@ -143,7 +150,136 @@ fn content(w: &Workspace) -> Workspace {
     w
 }
 
+/// What a group of charts shares.
+#[derive(Clone)]
+struct Common {
+    symbol: String,
+    tf: Tf,
+    style: ChartStyle,
+    log: bool,
+    spacing: f32,
+    auto_y: bool,
+    y: (f64, f64),
+    hide: bool,
+    fed: bool,
+    indicators: Vec<Indicator>,
+}
+
+impl Common {
+    fn of(c: &ChartState) -> Self {
+        Self { symbol: c.sym.symbol.clone(), tf: c.tf, style: c.style, log: c.log, spacing: c.spacing, auto_y: c.auto_y, y: c.y, hide: c.hide_indicators, fed: c.fed_marks, indicators: c.indicators.clone() }
+    }
+
+    /// Height of the price scale.
+    fn span(y: (f64, f64), log: bool) -> f64 {
+        if log { (y.1.max(1e-12) / y.0.max(1e-12)).ln() } else { y.1 - y.0 }
+    }
+
+    /// Do to `other` what turned `self` into `new`. Returns false when nothing happened.
+    fn pass_on(&self, new: &ChartState, other: &mut ChartState) -> bool {
+        let mut any = false;
+        if self.tf != new.tf {
+            other.set_tf(new.tf);
+            any = true;
+        }
+        for (old, new, o) in [(self.log, new.log, &mut other.log), (self.hide, new.hide_indicators, &mut other.hide_indicators), (self.fed, new.fed_marks, &mut other.fed_marks)] {
+            if old != new {
+                *o = new;
+                any = true;
+            }
+        }
+        if self.style != new.style {
+            other.style = new.style;
+            any = true;
+        }
+        if self.spacing != new.spacing {
+            other.spacing = new.spacing;
+            if new.symbol_is(&self.symbol) {
+                other.offset = new.offset;
+            }
+            any = true;
+        }
+        if new.symbol_is(&self.symbol) && self.log == new.log && self.tf == new.tf {
+            let k = Self::span(new.y, new.log) / Self::span(self.y, self.log);
+            if new.auto_y && !self.auto_y {
+                other.auto_y = true;
+                any = true;
+            } else if !new.auto_y && k.is_finite() && (k - 1.0).abs() > 1e-9 {
+                // Prices differ, so the scale is stretched by the same share.
+                other.auto_y = false;
+                other.y = crate::view::zoom_y(other.y, k, other.log);
+                any = true;
+            }
+        }
+        if self.indicators != new.indicators {
+            mirror(&self.indicators, &new.indicators, other);
+            any = true;
+        }
+        any
+    }
+}
+
+/// Repeat a change to one chart's indicators on another chart. The nth indicator of a kind goes
+/// with the nth of that kind.
+fn mirror(before: &[Indicator], after: &[Indicator], other: &mut ChartState) {
+    let place = |list: &[Indicator], id: u64| {
+        let k = list.iter().find(|i| i.id == id)?.kind;
+        Some((k, list.iter().filter(|i| i.kind == k).position(|i| i.id == id)?))
+    };
+    let twin = |list: &[Indicator], at: Option<(Kind, usize)>| {
+        let (k, n) = at?;
+        list.iter().enumerate().filter(|(_, i)| i.kind == k).nth(n).map(|(i, _)| i)
+    };
+    // Changes first, while the places still match.
+    for new in after {
+        if before.iter().any(|b| b.id == new.id && b != new) {
+            if let Some(i) = twin(&other.indicators, place(before, new.id)) {
+                other.indicators[i] = Indicator { id: other.indicators[i].id, ..new.clone() };
+            }
+        }
+    }
+    let gone: Vec<usize> = before.iter().filter(|b| !after.iter().any(|a| a.id == b.id)).filter_map(|b| twin(&other.indicators, place(before, b.id))).collect();
+    let mut k = 0;
+    other.indicators.retain(|_| {
+        k += 1;
+        !gone.contains(&(k - 1))
+    });
+    for new in after.iter().filter(|a| !before.iter().any(|b| b.id == a.id)) {
+        let id = other.take_id();
+        other.indicators.push(Indicator { id, ..new.clone() });
+    }
+}
+
 impl App {
+    /// The charts that change together with the active one.
+    fn group(&self) -> Vec<usize> {
+        let w = &self.store.work;
+        let g: Vec<usize> = self.picked.iter().copied().filter(|i| *i < w.layout.count()).collect();
+        if g.len() > 1 && g.contains(&w.active) { g } else { vec![] }
+    }
+
+    fn snapshot(&self) -> Vec<(usize, Common)> {
+        self.group().into_iter().map(|i| (i, Common::of(&self.store.work.charts[i]))).collect()
+    }
+
+    /// Whatever changed on one chart of the group since the snapshot happens on the others too.
+    fn share(&mut self, before: &[(usize, Common)]) {
+        let g = self.group();
+        if g.len() != before.len() || g.iter().zip(before).any(|(a, b)| *a != b.0) {
+            return;
+        }
+        for (i, old) in before {
+            let new = self.store.work.charts[*i].clone();
+            let mut any = false;
+            for k in g.iter().filter(|k| *k != i) {
+                any |= old.pass_on(&new, &mut self.store.work.charts[*k]);
+            }
+            if any {
+                return;
+            }
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext, store: Store, warning: Option<String>) -> Self {
         theme::fonts(&cc.egui_ctx);
         let (feed, rx) = Feed::new(cc.egui_ctx.clone());
@@ -182,6 +318,10 @@ impl App {
             phone: false,
             page: Page::Chart,
             tools_open: false,
+            picked: BTreeSet::new(),
+            #[cfg(windows)]
+            glass: crate::glass::Glass::new(cc),
+            clear: false,
             #[cfg(feature = "uitest")]
             script: crate::uitest::Script::from_env(),
         };
@@ -209,9 +349,15 @@ impl App {
             Accent::Custom(c) => c,
             Accent::Windows => theme::windows_accent().unwrap_or(ACCENTS[0].1),
         };
+        let (glass, see) = (s.glass, s.see_through / 100.0);
         let p = Palette::new(dark, accent);
+        let p = if glass { p.glassy(see) } else { p };
         if force || p != self.pal {
             p.apply(ctx);
+            #[cfg(windows)]
+            if let Some(g) = self.glass {
+                self.clear = g.apply(glass, dark, [p.accent.r(), p.accent.g(), p.accent.b()]);
+            }
             platform::bars(dark);
             self.pal = p;
         }
@@ -532,6 +678,7 @@ impl App {
             }
         }
         self.rts.clear();
+        self.picked.clear();
         self.tool = None;
         self.dialog = None;
     }
@@ -549,6 +696,7 @@ impl App {
             w.charts.push(c);
         }
         w.active = w.active.min(l.count() - 1);
+        self.picked.retain(|i| *i < l.count());
     }
 
     pub(crate) fn open_chart(&mut self, s: SymbolRef) {
@@ -610,6 +758,10 @@ impl App {
                 rt.step(st, undo);
             }
             if esc {
+                // One step at a time: the selection of charts goes last.
+                if self.tool.is_none() && rt.selected.is_none() && !rt.measuring() {
+                    self.picked.clear();
+                }
                 rt.cancel();
                 self.tool = None;
             }
@@ -675,6 +827,73 @@ impl App {
         });
     }
 
+    /// Choosing the charts that change together.
+    fn pick_menu(&mut self, ui: &mut Ui) {
+        let n = self.store.work.layout.count();
+        if n < 2 {
+            return;
+        }
+        let g = self.group();
+        let text = if g.is_empty() { format!("{} Select charts", ic::SELECTION_ALL) } else { format!("{} {} of {n} selected", ic::SELECTION_ALL, g.len()) };
+        let b = egui::Button::selectable(!g.is_empty(), text);
+        let resp = ui.add(b).on_hover_text("Change several charts at once: indicators, timeframe, style and scale. Ctrl + click on a chart also adds or removes it");
+        Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(230.0);
+            ui.horizontal(|ui| {
+                if ui.button("Select all").clicked() {
+                    self.picked = (0..n).collect();
+                }
+                if ui.add_enabled(!self.picked.is_empty(), egui::Button::new("Select none")).clicked() {
+                    self.picked.clear();
+                }
+            });
+            ui.separator();
+            let room = ui.ctx().content_rect().height() - 230.0;
+            egui::ScrollArea::vertical().max_height(room.max(120.0)).show(ui, |ui| {
+                for i in 0..n {
+                    let c = &self.store.work.charts[i];
+                    let mut on = self.picked.contains(&i);
+                    if ui.checkbox(&mut on, format!("{}  ·  {}", c.sym.name, c.tf.label())).changed() {
+                        self.pick(i);
+                    }
+                }
+            });
+            ui.separator();
+            if ui.add_enabled(self.group().len() > 1, egui::Button::new("Copy indicators and scale to all selected")).on_hover_text("Give the other selected charts the same indicators, timeframe, style and zoom as the active chart").clicked() {
+                let from = self.chart().clone();
+                for i in self.group().into_iter().filter(|i| *i != self.store.work.active) {
+                    let c = &mut self.store.work.charts[i];
+                    c.set_tf(from.tf);
+                    (c.style, c.log, c.spacing, c.offset, c.auto_y) = (from.style, from.log, from.spacing, from.offset, true);
+                    (c.hide_indicators, c.fed_marks) = (from.hide_indicators, from.fed_marks);
+                    c.indicators.clear();
+                    for ind in &from.indicators {
+                        let id = c.take_id();
+                        c.indicators.push(Indicator { id, ..ind.clone() });
+                    }
+                }
+                ui.close();
+            }
+            let t = if self.group().is_empty() { "Pick two or more charts. What you then change on one happens on all of them." } else { "Indicators, timeframe, style and scale now change on all selected charts." };
+            ui.label(RichText::new(t).size(11.5).color(self.pal.muted));
+        });
+    }
+
+    fn pick(&mut self, i: usize) {
+        if !self.picked.remove(&i) {
+            // The first pick takes the chart you were on along.
+            if self.picked.is_empty() {
+                self.picked.insert(self.store.work.active);
+            }
+            self.picked.insert(i);
+        }
+        if !self.picked.contains(&self.store.work.active) {
+            if let Some(k) = self.picked.iter().next() {
+                self.store.work.active = *k;
+            }
+        }
+    }
+
     fn top_items(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
@@ -733,6 +952,7 @@ impl App {
             }
             ui.separator();
             ui.menu_button(format!("{} Layout", ic::SQUARES_FOUR), |ui| self.layout_menu(ui));
+            self.pick_menu(ui);
             let title = self.store.open.clone().unwrap_or_else(|| "Unsaved chart".into());
             let star = if self.changed() { "*" } else { "" };
             ui.menu_button(format!("{} {title}{star} {}", ic::FLOPPY_DISK, ic::CARET_DOWN), |ui| {
@@ -782,10 +1002,11 @@ impl App {
 
     fn tool_bar(&mut self, ui: &mut Ui) {
         let pal = self.pal;
+        let high = if self.phone { 32.0 } else { 29.0 };
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.vertical_centered(|ui| {
             let button = |ui: &mut Ui, on: bool, tip: String, draw: &dyn Fn(&egui::Painter, Rect, Color32)| {
-                let (r, resp) = ui.allocate_exact_size(vec2(34.0, 32.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(34.0, high), Sense::click());
                 if on || resp.hovered() {
                     ui.painter().rect_filled(r, 5.0, if on { pal.accent } else { pal.raised });
                 }
@@ -832,7 +1053,8 @@ impl App {
         let (n, active) = (w.layout.count(), w.active);
         let part = |a: f32, b: f32, k: f32| a + (b - a) * k;
         // Gaps on inner edges only.
-        let gap = |k: f32| if k <= 0.001 || k >= 0.999 { 0.0 } else { 1.0 };
+        let inner = if self.pal.glass { 3.0 } else { 1.0 };
+        let gap = |k: f32| if k <= 0.001 || k >= 0.999 { 0.0 } else { inner };
         let rects: Vec<Rect> = w
             .layout
             .cells(full.height() > full.width() * 1.1)
@@ -842,12 +1064,19 @@ impl App {
                 Rect::from_min_max(min, pos2(part(full.left(), full.right(), *x1) - gap(*x1), part(full.top(), full.bottom(), *y1) - gap(*y1)))
             })
             .collect();
-        ui.painter().rect_filled(full, 0.0, self.pal.border);
+        if !self.pal.glass {
+            ui.painter().rect_filled(full, 0.0, self.pal.border);
+        }
         self.rts.resize_with(self.store.work.charts.len(), ChartRt::default);
         let mut notes = vec![];
         let mut edit = None;
         let mut search = None;
+        let mut pick = None;
+        let group = self.group();
+        let time = chrono::Utc::now().timestamp();
         for i in 0..n {
+            let sym = &self.store.work.charts[i].sym.symbol;
+            let status = hours::status(sym, self.infos.get(sym), self.quotes.get(sym), time);
             let mut env = Env {
                 pal: &self.pal,
                 set: &mut self.store.settings,
@@ -856,12 +1085,20 @@ impl App {
                 tool: &mut self.tool,
                 active: i == active,
                 many: n > 1,
+                picked: group.contains(&i),
+                status,
                 notes: &mut notes,
             };
             let st = &mut self.store.work.charts[i];
             let o = show(ui, rects[i], Id::new(("chart", i)), st, &mut self.rts[i], &mut env);
-            if o.clicked || o.edit_indicator.is_some() || o.search {
+            if o.pick {
+                pick = Some(i);
+            } else if o.clicked || o.edit_indicator.is_some() || o.search {
                 self.store.work.active = i;
+                // A plain click outside the group ends it.
+                if !self.picked.contains(&i) {
+                    self.picked.clear();
+                }
             }
             edit = edit.or(o.edit_indicator);
             search = search.or(o.search.then_some(()));
@@ -871,6 +1108,9 @@ impl App {
                     (s.asked, s.error) = (-1e9, None);
                 }
             }
+        }
+        if let Some(i) = pick {
+            self.pick(i);
         }
         if self.store.work.active != active {
             // Only one chart has a selection at a time.
@@ -1046,6 +1286,7 @@ impl App {
     fn indicators_ui(&mut self, ui: &mut Ui) -> bool {
         let pal = self.pal;
         ui.set_min_width(430.0_f32.min(ui.ctx().content_rect().width() - 34.0));
+        self.group_hint(ui);
         for k in Kind::ALL {
             let d = k.def();
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
@@ -1067,8 +1308,16 @@ impl App {
         true
     }
 
+    fn group_hint(&self, ui: &mut Ui) {
+        let n = self.group().len();
+        if n > 1 {
+            ui.label(RichText::new(format!("{} Applies to all {n} selected charts", ic::SELECTION_ALL)).size(12.0).color(self.pal.accent));
+        }
+    }
+
     fn indicator_ui(&mut self, ui: &mut Ui, id: u64) -> bool {
         let pal = self.pal;
+        self.group_hint(ui);
         let Some(ind) = self.chart().indicators.iter_mut().find(|i| i.id == id) else { return false };
         let d = ind.kind.def();
         let head = |ui: &mut Ui, t: &str| {
@@ -1076,15 +1325,23 @@ impl App {
             ui.label(RichText::new(t).small().strong().color(pal.muted));
         };
         egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 260.0).max(200.0)).auto_shrink([false, true]).show(ui, |ui| {
+            let own = ind.kind == Kind::TrendCloud;
+            if own {
+                head(ui, "MOVING AVERAGES");
+                averages_ui(ui, ind, &pal);
+                head(ui, "MORE");
+            }
+            // The averages have their own rows above.
+            let nums = if own { 4 } else { 0 };
             egui::Grid::new("inputs").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-                for (v, n) in ind.nums.iter_mut().zip(d.nums) {
+                for (v, n) in ind.nums.iter_mut().zip(d.nums).skip(nums) {
                     ui.label(n.0);
                     let whole = n.1.fract() == 0.0 && n.2 >= 1.0;
                     let w = egui::DragValue::new(v).range(n.2..=n.3).speed(if whole { 0.3 } else { 0.05 }).max_decimals(if whole { 0 } else { 2 });
                     ui.add_sized([80.0, 22.0], w);
                     ui.end_row();
                 }
-                for (i, (v, c)) in ind.choices.iter_mut().zip(d.choices).enumerate() {
+                for (i, (v, c)) in ind.choices.iter_mut().zip(d.choices).enumerate().filter(|(i, _)| !own || *i < tc::C_TF) {
                     ui.label(c.0);
                     egui::ComboBox::from_id_salt(("choice", i)).selected_text(c.1[*v]).width(120.0).show_ui(ui, |ui| {
                         for (k, t) in c.1.iter().enumerate() {
@@ -1096,13 +1353,13 @@ impl App {
             });
             if !d.flags.is_empty() {
                 head(ui, "OPTIONS");
-                for (v, f) in ind.flags.iter_mut().zip(d.flags) {
+                for (v, f) in ind.flags.iter_mut().zip(d.flags).skip(nums) {
                     ui.checkbox(v, f.0);
                 }
             }
             head(ui, "COLORS");
             egui::Grid::new("styles").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
-                for (i, (s, sd)) in ind.styles.iter_mut().zip(d.styles).enumerate() {
+                for (i, (s, sd)) in ind.styles.iter_mut().zip(d.styles).enumerate().skip(nums) {
                     ui.checkbox(&mut s.visible, sd.0);
                     color_button(ui, Id::new(("style", id, i)), &mut s.color);
                     if sd.2 > 0.0 {
@@ -1341,6 +1598,22 @@ impl App {
                 s.accent = Accent::Custom([c[0], c[1], c[2]]);
             }
         });
+        if !cfg!(target_os = "android") {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Window").strong());
+            ui.checkbox(&mut s.glass, "Glass: let the colors behind the window shine through");
+            ui.add_enabled_ui(s.glass, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("See-through");
+                    ui.add(egui::Slider::new(&mut s.see_through, 0.0..=100.0).fixed_decimals(0).suffix("%"));
+                });
+            });
+            if ui.checkbox(&mut s.on_top, "Always on top of other windows").changed() {
+                on_top(ui.ctx(), s.on_top);
+            }
+        } else {
+            ui.checkbox(&mut s.glass, "Glass look");
+        }
         ui.add_space(8.0);
         ui.label(RichText::new("Chart").strong());
         ui.horizontal(|ui| {
@@ -1378,12 +1651,8 @@ impl App {
         let pal = self.pal;
         ui.set_width(420.0_f32.min(ui.ctx().content_rect().width() - 34.0));
         ui.horizontal(|ui| {
-            let icon = self.icon.get_or_insert_with(|| {
-                let i = image::load_from_memory(include_bytes!("../assets/hchart.png")).expect("icon").to_rgba8();
-                let i = egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i);
-                ui.ctx().load_texture("icon", i, egui::TextureOptions::LINEAR)
-            });
-            ui.add(egui::Image::new(&*icon).fit_to_exact_size(vec2(56.0, 56.0)));
+            let icon = self.app_icon(ui.ctx());
+            ui.add(egui::Image::new(&icon).fit_to_exact_size(vec2(56.0, 56.0)));
             ui.vertical(|ui| {
                 ui.label(RichText::new("HChart").size(22.0).strong());
                 ui.label(RichText::new(format!("Version {} for {}", env!("CARGO_PKG_VERSION"), if cfg!(target_os = "android") { "Android" } else { "Windows" })).color(pal.muted));
@@ -1425,7 +1694,7 @@ impl App {
         let mut close = None;
         egui::Area::new(Id::new("toasts")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -46.0)).order(egui::Order::Foreground).show(ctx, |ui| {
             for (i, (t, _)) in self.toasts.iter().enumerate() {
-                egui::Frame::new().fill(pal.raised).stroke(Stroke::new(1.0_f32, pal.accent)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                egui::Frame::new().fill(pal.solid).stroke(Stroke::new(1.0_f32, pal.accent)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t).color(pal.text));
                         if icon_button(ui, ic::X, 13.0, "Dismiss", false).clicked() {
@@ -1454,13 +1723,75 @@ impl App {
             return;
         }
         let _ = data;
-        let part = img.region(&self.charts_rect, Some(ctx.pixels_per_point()));
+        let mut part = img.region(&self.charts_rect, Some(ctx.pixels_per_point()));
+        // See-through parts get the plain background colour.
+        let base = if self.pal.dark { 24.0 } else { 247.0 };
+        for p in part.pixels.iter_mut() {
+            let k = base * (1.0 - p.a() as f32 / 255.0);
+            let f = |x: u8| (x as f32 + k).min(255.0) as u8;
+            *p = Color32::from_rgb(f(p.r()), f(p.g()), f(p.b()));
+        }
         let sym: String = self.chart().sym.symbol.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
         let name = format!("{sym} {}.png", chrono::Local::now().format("%Y-%m-%d %H-%M-%S"));
         let done = png(&part).and_then(|b| platform::save_picture(&b, &name));
         let text = done.unwrap_or_else(|e| format!("Could not save the picture: {e}"));
         self.toast(ctx, text, 6.0);
     }
+}
+
+fn choice(ui: &mut Ui, id: &str, n: usize, v: &mut usize, all: &[&str], wide: f32) -> bool {
+    let before = *v;
+    egui::ComboBox::from_id_salt((id, n)).selected_text(all.get(*v).copied().unwrap_or("Mixed")).width(wide).show_ui(ui, |ui| {
+        for (k, t) in all.iter().enumerate() {
+            ui.selectable_value(v, k, *t);
+        }
+    });
+    before != *v
+}
+
+/// The four averages of the Trend Cloud, one row each, with the common choices on top.
+fn averages_ui(ui: &mut Ui, ind: &mut Indicator, pal: &Palette) {
+    let d = ind.kind.def();
+    let small = |t: &str| RichText::new(t).size(11.5).color(pal.muted);
+    // What all four have in common, or a number past the end.
+    let common = |from: usize| if ind.choices[from + 1..from + 4].iter().all(|x| *x == ind.choices[from]) { ind.choices[from] } else { usize::MAX };
+    let (mut kind, mut tf) = (common(tc::C_MA), common(tc::C_TF));
+    egui::Grid::new("averages-all").num_columns(3).spacing([8.0, 3.0]).show(ui, |ui| {
+        for t in ["Type of all", "Price used", "Timeframe of all"] {
+            ui.label(small(t));
+        }
+        ui.end_row();
+        if choice(ui, "ma-all", 0, &mut kind, d.choices[tc::C_MA].1, 100.0) {
+            ind.choices[tc::C_MA..tc::C_MA + 4].fill(kind);
+        }
+        choice(ui, "ma-src", 0, &mut ind.choices[tc::C_SRC], d.choices[tc::C_SRC].1, 100.0);
+        if choice(ui, "ma-tf", 0, &mut tf, d.choices[tc::C_TF].1, 100.0) {
+            ind.choices[tc::C_TF..tc::C_TF + 4].fill(tf);
+        }
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    egui::Grid::new("averages").num_columns(7).spacing([7.0, 5.0]).show(ui, |ui| {
+        for t in ["", "Length", "Type", "Timeframe", "Color", "Width", "Trend"] {
+            ui.label(small(t));
+        }
+        ui.end_row();
+        for i in 0..4 {
+            ui.checkbox(&mut ind.styles[i].visible, "").on_hover_text("Show this average");
+            ui.add_sized([50.0, 22.0], egui::DragValue::new(&mut ind.nums[i]).range(1.0..=1000.0).speed(0.3).max_decimals(0));
+            choice(ui, "ma-kind", i, &mut ind.choices[tc::C_MA + i], d.choices[tc::C_MA].1, 92.0);
+            choice(ui, "ma-tf-own", i, &mut ind.choices[tc::C_TF + i], d.choices[tc::C_TF].1, 58.0);
+            color_button(ui, Id::new(("average", ind.id, i)), &mut ind.styles[i].color);
+            width_menu(ui, &mut ind.styles[i].width);
+            ui.checkbox(&mut ind.flags[tc::F_DYN + i], "").on_hover_text("Dynamic: color by whether price is above or below");
+            ui.end_row();
+        }
+    });
+}
+
+fn on_top(ctx: &egui::Context, on: bool) {
+    let level = if on { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
 }
 
 fn png(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
@@ -1472,11 +1803,78 @@ fn png(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
 }
 
 impl App {
+    fn app_icon(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        let load = || {
+            let i = image::load_from_memory(include_bytes!("../assets/hchart.png")).expect("icon").to_rgba8();
+            let i = egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i);
+            ctx.load_texture("icon", i, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)))
+        };
+        self.icon.get_or_insert_with(load).clone()
+    }
+
+    /// The app's own title bar: drag to move, double-click for full size, and the pin.
+    fn title_bar(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let ctx = ui.ctx().clone();
+        let r = ui.max_rect();
+        let full = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let resp = ui.interact(r, Id::new("title-drag"), Sense::click_and_drag());
+        if resp.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!full));
+        } else if resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let icon = self.app_icon(&ctx);
+        let pic = Rect::from_center_size(pos2(r.left() + 19.0, r.center().y), vec2(18.0, 18.0));
+        egui::Image::new(&icon).paint_at(ui, pic);
+        let name = self.store.open.as_ref().map_or("HChart".to_string(), |n| format!("HChart  ·  {n}"));
+        let edge = r.right() - 46.0 * 4.0;
+        ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(edge, r.bottom()))).text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), pal.text);
+        let on = self.store.settings.on_top;
+        let all = [
+            (if on { egui_phosphor::fill::PUSH_PIN } else { ic::PUSH_PIN }, if on { "Always on top: on" } else { "Always on top: off" }),
+            (ic::MINUS, "Minimize"),
+            (if full { ic::COPY_SIMPLE } else { ic::SQUARE }, if full { "Restore" } else { "Maximize" }),
+            (ic::X, "Close"),
+        ];
+        for (i, (g, tip)) in all.into_iter().enumerate() {
+            let b = Rect::from_min_size(pos2(edge + 46.0 * i as f32, r.top()), vec2(46.0, r.height()));
+            let resp = ui.interact(b, Id::new(("title", i)), Sense::click());
+            let hot = resp.hovered();
+            if hot {
+                ui.painter().rect_filled(b, 0.0, if i == 3 { Color32::from_rgb(196, 43, 28) } else { pal.text.gamma_multiply(0.1) });
+            }
+            let c = match i {
+                0 if on => pal.accent,
+                3 if hot => Color32::WHITE,
+                _ => pal.text,
+            };
+            let font = if i == 0 && on { egui::FontFamily::Name("icons-fill".into()) } else { egui::FontFamily::Proportional };
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, g, egui::FontId::new(if i == 0 { 16.0 } else { 14.0 }, font), c);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+            if resp.on_hover_text(tip).clicked() {
+                match i {
+                    0 => {
+                        self.store.settings.on_top = !on;
+                        on_top(&ctx, !on);
+                    }
+                    1 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    2 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!full)),
+                    _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                }
+            }
+        }
+        if !full {
+            window_edges(&ctx);
+        }
+    }
+
     /// One page at a time, with the pages along the bottom.
     fn phone_ui(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
-        let bar = |x: i8, y: i8| egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(x, y));
-        egui::TopBottomPanel::bottom("pages").frame(bar(4, 3)).exact_height(50.0).show(ctx, |ui| {
+        let bar = |x: i8, y: i8| pal.card(x, y);
+        let line = !pal.glass;
+        egui::TopBottomPanel::bottom("pages").show_separator_line(line).frame(bar(4, 3)).exact_height(50.0).show(ctx, |ui| {
             let all = [(Some(Page::Chart), ic::CHART_LINE_UP, "Chart"), (Some(Page::Watch), ic::LIST_BULLETS, "Watchlist"), (Some(Page::Market), ic::NEWSPAPER, "Market"), (None, ic::GEAR_SIX, "Settings")];
             let w = ui.available_width() / all.len() as f32;
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -1501,13 +1899,13 @@ impl App {
         });
         match self.page {
             Page::Chart => {
-                egui::TopBottomPanel::top("top").frame(bar(6, 5)).show(ctx, |ui| self.top_bar(ui));
+                egui::TopBottomPanel::top("top").show_separator_line(line).frame(bar(6, 5)).show(ctx, |ui| self.top_bar(ui));
                 if self.tools_open {
-                    egui::SidePanel::left("tools").frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| {
+                    egui::SidePanel::left("tools").show_separator_line(line).frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| {
                         egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.tool_bar(ui));
                     });
                 }
-                egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.charts(ui));
+                egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(if pal.glass { 3 } else { 0 })).show(ctx, |ui| self.charts(ui));
             }
             Page::Watch => {
                 egui::CentralPanel::default().frame(bar(8, 8)).show(ctx, |ui| self.watchlist(ui));
@@ -1519,7 +1917,56 @@ impl App {
     }
 }
 
+/// Two wide patches of the accent colour that fade out.
+fn glow(p: &egui::Painter, r: Rect, pal: &Palette) {
+    let mut m = egui::Mesh::default();
+    let size = r.size().max_elem() * 0.75;
+    for (at, k) in [(r.right_top(), 0.22), (r.left_bottom(), 0.14)] {
+        let c = m.vertices.len() as u32;
+        m.colored_vertex(at, pal.accent.gamma_multiply(k));
+        for i in 0..=48 {
+            let a = i as f32 / 48.0 * std::f32::consts::TAU;
+            m.colored_vertex(at + vec2(a.cos(), a.sin()) * size, Color32::TRANSPARENT);
+            if i > 0 {
+                m.add_triangle(c, c + i, c + i + 1);
+            }
+        }
+    }
+    p.add(egui::Shape::mesh(m));
+}
+
+/// The outer few pixels change the size of the window.
+fn window_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon as C, ResizeDirection as D};
+    let r = ctx.content_rect();
+    let (e, k) = (5.0, 12.0);
+    let (a, b) = (r.min, r.max);
+    let at = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+    let all = [
+        (D::North, at(a.x + k, a.y, b.x - k, a.y + e), C::ResizeVertical),
+        (D::South, at(a.x + k, b.y - e, b.x - k, b.y), C::ResizeVertical),
+        (D::West, at(a.x, a.y + k, a.x + e, b.y - k), C::ResizeHorizontal),
+        (D::East, at(b.x - e, a.y + k, b.x, b.y - k), C::ResizeHorizontal),
+        (D::NorthWest, at(a.x, a.y, a.x + k, a.y + k), C::ResizeNwSe),
+        (D::SouthEast, at(b.x - k, b.y - k, b.x, b.y), C::ResizeNwSe),
+        (D::NorthEast, at(b.x - k, a.y, b.x, a.y + e), C::ResizeNeSw),
+        (D::SouthWest, at(a.x, b.y - k, a.x + k, b.y), C::ResizeNeSw),
+    ];
+    for (i, (d, r, c)) in all.into_iter().enumerate() {
+        egui::Area::new(Id::new(("window-edge", i))).order(egui::Order::Foreground).fixed_pos(r.min).constrain(false).show(ctx, |ui| {
+            let resp = ui.allocate_response(r.size(), Sense::drag()).on_hover_cursor(c);
+            if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+            }
+        });
+    }
+}
+
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(target_os = "android")]
         if ctx.cumulative_frame_nr() == 0 {
@@ -1534,21 +1981,32 @@ impl eframe::App for App {
         }
         self.pictures(ctx);
         self.keys(ctx);
+        let before = self.snapshot();
 
         let pal = self.pal;
-        let bar = |x: i8, y: i8| egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(x, y));
+        // Glass needs the desktop behind it. Where that is not possible, a soft glow stands in.
+        let back = ctx.layer_painter(egui::LayerId::background());
+        back.rect_filled(ctx.viewport_rect(), 0.0, if pal.glass && !self.clear { pal.solid.to_opaque() } else { pal.base });
+        if pal.glass && !self.clear {
+            glow(&back, ctx.viewport_rect(), &pal);
+        }
+        #[cfg(not(target_os = "android"))]
+        egui::TopBottomPanel::top("title").frame(egui::Frame::new()).exact_height(32.0).show_separator_line(false).show(ctx, |ui| self.title_bar(ui));
+        let line = !pal.glass;
+        let bar = |x: i8, y: i8| pal.card(x, y);
+        let edge = || egui::Frame::new().fill(if pal.glass { Color32::TRANSPARENT } else { pal.panel });
         let [left, top, right, bottom] = platform::edges().map(|x| x / ctx.pixels_per_point());
         if top > 0.0 {
-            egui::TopBottomPanel::top("edge-top").frame(bar(0, 0)).exact_height(top).show_separator_line(false).show(ctx, |_| {});
+            egui::TopBottomPanel::top("edge-top").frame(edge()).exact_height(top).show_separator_line(false).show(ctx, |_| {});
         }
         if bottom > 0.0 {
-            egui::TopBottomPanel::bottom("edge-bottom").frame(bar(0, 0)).exact_height(bottom).show_separator_line(false).show(ctx, |_| {});
+            egui::TopBottomPanel::bottom("edge-bottom").frame(edge()).exact_height(bottom).show_separator_line(false).show(ctx, |_| {});
         }
         if left > 0.0 {
-            egui::SidePanel::left("edge-left").frame(bar(0, 0)).exact_width(left).resizable(false).show_separator_line(false).show(ctx, |_| {});
+            egui::SidePanel::left("edge-left").frame(edge()).exact_width(left).resizable(false).show_separator_line(false).show(ctx, |_| {});
         }
         if right > 0.0 {
-            egui::SidePanel::right("edge-right").frame(bar(0, 0)).exact_width(right).resizable(false).show_separator_line(false).show(ctx, |_| {});
+            egui::SidePanel::right("edge-right").frame(edge()).exact_width(right).resizable(false).show_separator_line(false).show(ctx, |_| {});
         }
         let room = ctx.content_rect();
         self.phone = room.width() < 640.0 || (cfg!(target_os = "android") && room.size().min_elem() < 560.0);
@@ -1556,27 +2014,30 @@ impl eframe::App for App {
             self.phone_ui(ctx);
         } else {
             self.page = Page::Chart;
-            egui::TopBottomPanel::top("top").frame(bar(8, 5)).show(ctx, |ui| self.top_bar(ui));
+            egui::TopBottomPanel::top("top").show_separator_line(line).frame(bar(8, 5)).show(ctx, |ui| self.top_bar(ui));
             if self.store.settings.market.show {
                 let height = self.store.settings.market.height;
-                let panel = egui::TopBottomPanel::bottom("market").frame(bar(8, 5)).resizable(true).default_height(height).height_range(110.0..=(room.height() * 0.6).max(120.0));
+                let panel = egui::TopBottomPanel::bottom("market").show_separator_line(line).frame(bar(8, 5)).resizable(true).default_height(height).height_range(110.0..=(room.height() * 0.6).max(120.0));
                 let r = panel.show(ctx, |ui| {
                     self.market_bar(ui);
                     self.market_row(ui);
                 });
                 self.store.settings.market.height = r.response.rect.height().round();
             }
-            egui::SidePanel::left("tools").frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| self.tool_bar(ui));
+            egui::SidePanel::left("tools").show_separator_line(line).frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| {
+                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.tool_bar(ui));
+            });
             if self.store.settings.show_watchlist {
                 let least = crate::watch::least_width(&self.store.settings.watch);
                 let width = self.store.settings.watch_width.clamp(least, 620.0);
-                let panel = egui::SidePanel::right("watch").frame(bar(8, 6)).default_width(width).width_range(least..=620.0);
+                let panel = egui::SidePanel::right("watch").show_separator_line(line).frame(bar(8, 6)).default_width(width).width_range(least..=620.0);
                 let r = panel.show(ctx, |ui| self.watchlist(ui)).response.rect;
                 self.store.settings.watch_width = r.width().round();
             }
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.charts(ui));
+            egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(if pal.glass { 3 } else { 0 })).show(ctx, |ui| self.charts(ui));
         }
         self.dialogs(ctx);
+        self.share(&before);
         self.toasts(ctx);
 
         if now >= self.next_save {
@@ -1620,6 +2081,41 @@ mod tests {
         assert!(content(&a) == content(&b));
         b.charts[0].add_indicator(Kind::Rsi);
         assert!(content(&a) != content(&b));
+    }
+
+    #[test]
+    fn selected_charts_change_together() {
+        let mut a = ChartState::new(SymbolRef::new("A", "A"));
+        let mut b = ChartState::new(SymbolRef::new("B", "B"));
+        (a.y, b.y, a.auto_y) = ((0.0, 10.0), (100.0, 200.0), false);
+        b.add_indicator(Kind::Rsi);
+        let step = |a: &mut ChartState, b: &mut ChartState, f: &dyn Fn(&mut ChartState)| {
+            let old = Common::of(a);
+            f(a);
+            let new = a.clone();
+            old.pass_on(&new, b)
+        };
+        assert!(!step(&mut a, &mut b, &|_| {}));
+        assert!(step(&mut a, &mut b, &|a| {
+            a.add_indicator(Kind::TrendCloud);
+            a.add_indicator(Kind::Sma);
+        }));
+        assert_eq!(b.indicators.iter().map(|i| i.kind).collect::<Vec<_>>(), [Kind::Rsi, Kind::TrendCloud, Kind::Sma]);
+        step(&mut a, &mut b, &|a| a.indicators[1].nums[0] = 99.0);
+        assert_eq!((b.indicators[2].nums[0], b.indicators[0].nums[0]), (99.0, 14.0));
+        step(&mut a, &mut b, &|a| {
+            a.indicators.remove(0);
+        });
+        assert_eq!(b.indicators.iter().map(|i| i.kind).collect::<Vec<_>>(), [Kind::Rsi, Kind::Sma]);
+        step(&mut a, &mut b, &|a| a.spacing = 3.0);
+        step(&mut a, &mut b, &|a| a.y = (2.5, 7.5));
+        assert_eq!((b.spacing, b.auto_y, b.y), (3.0, false, (125.0, 175.0)));
+        // Moving up and down keeps the scale, so it stays on one chart.
+        assert!(!step(&mut a, &mut b, &|a| a.y = (12.5, 17.5)));
+        step(&mut a, &mut b, &|a| a.auto_y = true);
+        step(&mut a, &mut b, &|a| a.set_tf(Tf::H1));
+        assert!(b.auto_y && b.tf == Tf::H1);
+        assert!(!step(&mut a, &mut b, &|a| a.set_symbol(SymbolRef::new("C", "C"))));
     }
 
     #[test]

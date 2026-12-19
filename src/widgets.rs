@@ -112,21 +112,55 @@ pub fn width_menu(ui: &mut Ui, w: &mut f32) {
 pub enum BarAction {
     Delete,
     Clone,
+    /// Type in the text again.
+    Write,
+}
+
+fn note_bar(ui: &mut Ui, d: &mut Drawing) {
+    let n = &mut d.note;
+    ui.add(egui::DragValue::new(&mut n.size).range(8.0..=120.0).speed(0.3).max_decimals(0)).on_hover_text("Size: drag, or click and type");
+    for (on, icon, tip) in [(&mut n.bold, ic::TEXT_B, "Bold"), (&mut n.italic, ic::TEXT_ITALIC, "Italic"), (&mut n.underline, ic::TEXT_UNDERLINE, "Underline"), (&mut n.strike, ic::TEXT_STRIKETHROUGH, "Strikethrough")] {
+        if icon_button(ui, icon, 16.0, tip, *on).clicked() {
+            *on = !*on;
+        }
+    }
+    let icon = [ic::TEXT_ALIGN_LEFT, ic::TEXT_ALIGN_CENTER, ic::TEXT_ALIGN_RIGHT][n.align.min(2) as usize];
+    if icon_button(ui, icon, 16.0, "Align left, center or right", false).clicked() {
+        n.align = (n.align + 1) % 3;
+    }
+    if icon_button(ui, ic::PAINT_BUCKET, 16.0, "Background", n.back.is_some()).clicked() {
+        n.back = if n.back.is_some() { None } else { Some([41, 98, 255, 70]) };
+    }
+    if let Some(c) = &mut n.back {
+        color_button(ui, Id::new("note-back"), c);
+    }
+    if icon_button(ui, ic::SQUARE, 16.0, "Border", n.border).clicked() {
+        n.border = !n.border;
+    }
 }
 
 /// Colour, thickness and the other options of a drawing.
 pub fn look_bar(ui: &mut Ui, pal: &Palette, d: &mut Drawing, editing: bool) -> Option<BarAction> {
     let mut act = None;
-    let frame = egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 5));
+    let frame = egui::Frame::new().fill(pal.solid).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 5));
     frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
+        // One row where it fits; phones get two.
+        ui.set_max_width((ui.ctx().content_rect().width() - 40.0).min(600.0));
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.label(RichText::new(d.tool.name()).size(12.0).color(pal.muted));
             color_button(ui, Id::new("look-color"), &mut d.look.color);
-            width_menu(ui, &mut d.look.width);
-            sample_menu(ui, "Line style", &mut d.look.dash, &[0, 1, 2], |p, r, s, c| {
+            if d.tool == Tool::Text {
+                note_bar(ui, d);
+                if editing && icon_button(ui, ic::PENCIL_SIMPLE, 16.0, "Edit the words (double-click)", false).clicked() {
+                    act = Some(BarAction::Write);
+                }
+            } else {
+                width_menu(ui, &mut d.look.width);
+                sample_menu(ui, "Line style", &mut d.look.dash, &[0, 1, 2], |p, r, s, c| {
                 crate::drawings::stroke_path(p, &[pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(2.0_f32, c), s);
-            });
+                });
+            }
             if d.tool.has_fill() && icon_button(ui, ic::PAINT_BUCKET, 16.0, "Fill", d.look.fill).clicked() {
                 d.look.fill = !d.look.fill;
             }

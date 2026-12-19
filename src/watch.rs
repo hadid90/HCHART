@@ -473,10 +473,21 @@ impl App {
                 }
             }
         }
-        let resp = resp.on_hover_text(if s.name.is_empty() { s.symbol.clone() } else { format!("{}\n{}", s.name, s.symbol) });
+        let state = crate::hours::status(&s.symbol, self.infos.get(&s.symbol), self.quotes.get(&s.symbol), chrono::Utc::now().timestamp());
+        if let Some(st) = &state {
+            use crate::hours::State;
+            let c = match st.state {
+                State::Open => self.change_color(1.0),
+                State::Extended => Color32::from_rgb(255, 170, 40),
+                State::Closed => pal.muted.gamma_multiply(0.45),
+            };
+            ui.painter().circle_filled(pos2(r.left() + 3.5, r.center().y), if current { 0.0 } else { 2.0 }, c);
+        }
+        let when = state.map_or(String::new(), |s| format!("\n{}", s.text));
+        let resp = resp.on_hover_text(if s.name.is_empty() { s.symbol.clone() } else { format!("{}\n{}", s.name, s.symbol) } + &when);
         if over {
             let b = Rect::from_center_size(pos2(r.right() - 11.0, r.center().y), vec2(20.0, 20.0));
-            ui.painter().rect_filled(b.expand(1.0), 4.0, pal.raised);
+            ui.painter().rect_filled(b.expand(1.0), 4.0, pal.solid);
             let xr = ui.interact(b, Id::new(("unwatch", i)), Sense::click()).on_hover_text("Remove from watchlist");
             ui.painter().text(b.center(), Align2::CENTER_CENTER, ic::X, f(13.0), if xr.hovered() { self.change_color(-1.0) } else { pal.muted });
             if xr.clicked() {

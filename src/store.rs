@@ -1,7 +1,7 @@
 //! Everything that is saved between runs, as one readable JSON file. Windows and Android use the
 //! same file, so it can be carried from one to the other.
 use crate::chart::ChartState;
-use crate::drawings::Look;
+use crate::drawings::{Look, Note};
 use crate::model::*;
 use crate::theme::{Accent, Mode};
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,10 @@ impl Watchlist {
 pub struct Settings {
     pub mode: Mode,
     pub accent: Accent,
+    pub glass: bool,
+    /// How much of the desktop shows through, in percent.
+    pub see_through: f32,
+    pub on_top: bool,
     pub up: [u8; 3],
     pub down: [u8; 3],
     pub grid: bool,
@@ -195,6 +199,9 @@ pub struct Settings {
     pub watch_width: f32,
     pub market: MarketView,
     pub look: Look,
+    /// The format of the last text, without its words.
+    pub note: Note,
+    pub text_color: [u8; 4],
     pub size: [f32; 2],
     pub maximized: bool,
 }
@@ -204,6 +211,9 @@ impl Default for Settings {
         Self {
             mode: Mode::System,
             accent: Accent::Windows,
+            glass: true,
+            see_through: 60.0,
+            on_top: false,
             up: [38, 166, 154],
             down: [239, 83, 80],
             grid: true,
@@ -214,6 +224,8 @@ impl Default for Settings {
             watch_width: 340.0,
             market: MarketView::default(),
             look: Look::default(),
+            note: Note::default(),
+            text_color: [255, 152, 0, 255],
             size: [1400.0, 860.0],
             maximized: true,
         }
@@ -322,7 +334,7 @@ impl Store {
     pub fn import(&mut self, text: &str) -> Result<(), String> {
         let mut new = Self::parse(text)?;
         let s = &self.settings;
-        (new.settings.size, new.settings.maximized) = (s.size, s.maximized);
+        (new.settings.size, new.settings.maximized, new.settings.on_top) = (s.size, s.maximized, s.on_top);
         (new.settings.watch_width, new.settings.market.height) = (s.watch_width, s.market.height);
         let keep = serde_json::to_string_pretty(&self).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(dir()).and_then(|()| std::fs::write(dir().join("HChart-settings-before-import.json"), keep)).map_err(|e| format!("your current data could not be kept first: {e}"))?;

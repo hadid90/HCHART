@@ -1,7 +1,7 @@
 //! Replays a script of mouse and keyboard input inside the app, for UI tests.
 //! Run with `cargo run --features uitest` and HCHART_SCRIPT set to a file. One command per line:
 //! wait MS | move X Y | down | up | click X Y | dbl X Y | rclick X Y | drag X1 Y1 X2 Y2 | wheel DY
-//! key NAME [alt|ctrl|shift...] | text WORDS | shot FILE | quit
+//! hold shift|ctrl|none | key NAME [alt|ctrl|shift...] | text WORDS | shot FILE | quit
 use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2};
 use std::collections::VecDeque;
 
@@ -13,6 +13,7 @@ enum Act {
     Key(Key, Modifiers),
     Text(String),
     Shot(String),
+    Hold(Modifiers),
     Quit,
 }
 
@@ -22,6 +23,7 @@ pub struct Script {
     at: Pos2,
     until: f64,
     on: bool,
+    held: Modifiers,
 }
 
 impl Script {
@@ -72,6 +74,11 @@ impl Script {
                     });
                     q.push_back(Act::Key(k, m));
                 }
+                "hold" => q.push_back(Act::Hold(match rest {
+                    "shift" => Modifiers::SHIFT,
+                    "ctrl" => Modifiers::CTRL | Modifiers::COMMAND,
+                    _ => Modifiers::NONE,
+                })),
                 "text" => q.push_back(Act::Text(rest.into())),
                 "shot" => q.push_back(Act::Shot(rest.into())),
                 "quit" => q.push_back(Act::Quit),
@@ -88,13 +95,14 @@ impl Script {
         // The real mouse must not disturb the script.
         raw.events.retain(|e| matches!(e, Event::Screenshot { .. }));
         raw.focused = true;
+        raw.modifiers = self.held;
         ctx.request_repaint();
         let now = raw.time.unwrap_or(0.0);
         if now < self.until {
             return;
         }
         let Some(a) = self.acts.pop_front() else { return };
-        let modifiers = Modifiers::NONE;
+        let modifiers = self.held;
         match a {
             Act::Wait(s) => self.until = now + s,
             Act::Move(p) => {
@@ -115,6 +123,7 @@ impl Script {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(path)));
                 self.until = now + 0.3;
             }
+            Act::Hold(m) => self.held = m,
             Act::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }

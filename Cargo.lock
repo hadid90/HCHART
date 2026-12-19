@@ -910,7 +910,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hchart"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "chrono",
@@ -918,6 +918,7 @@ dependencies = [
  "egui-phosphor",
  "image",
  "jni 0.21.1",
+ "raw-window-handle",
  "rfd",
  "rustls",
  "rustls-platform-verifier",

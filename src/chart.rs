@@ -1,7 +1,8 @@
 //! One chart: its saved state, layout on screen, mouse handling and legend.
 use crate::data::FedMove;
-use crate::drawings::{rgba, stroke_path, Drawing, Tool};
-use crate::indicators::{compute, tc, Computed, Indicator, Kind, Plot};
+use crate::drawings::{opaque, paint_measure, rgba, stroke_path, Drawing, Look, Note, Tool, PAD};
+use crate::hours::{State, Status};
+use crate::indicators::{compute, rd, tc, Computed, Indicator, Kind, Plot};
 use crate::model::*;
 use crate::store::Settings;
 use crate::theme::Palette;
@@ -117,6 +118,10 @@ impl ChartState {
         self.next_id = self.next_id.max(top.unwrap_or(0) + 1);
     }
 
+    pub fn symbol_is(&self, s: &str) -> bool {
+        self.sym.symbol == s
+    }
+
     pub fn data_tf(&self) -> Tf {
         data_tf(&self.sym.symbol, self.tf)
     }
@@ -192,6 +197,18 @@ pub struct ChartRt {
     redo: Vec<Snapshot>,
     last_edit: f64,
     seen_bar: Option<(String, Tf, i64)>,
+    measure: Option<Measure>,
+    /// The text that is being typed, and whether the cursor still has to go there.
+    typing: Option<(u64, bool)>,
+    /// Where each text was painted.
+    notes: HashMap<u64, Rect>,
+}
+
+struct Measure {
+    from: (f64, f64),
+    to: (f64, f64),
+    /// Still following the mouse.
+    live: bool,
 }
 
 impl ChartRt {
@@ -225,6 +242,12 @@ impl ChartRt {
         self.draft = None;
         self.selected = None;
         self.drag = None;
+        self.measure = None;
+        self.typing = None;
+    }
+
+    pub fn measuring(&self) -> bool {
+        self.measure.is_some()
     }
 }
 
@@ -236,6 +259,9 @@ pub struct Env<'a> {
     pub tool: &'a mut Option<Tool>,
     pub active: bool,
     pub many: bool,
+    /// Part of a selection of several charts.
+    pub picked: bool,
+    pub status: Option<Status>,
     /// Alerts to show.
     pub notes: &'a mut Vec<String>,
 }
@@ -246,6 +272,8 @@ pub struct Out {
     pub edit_indicator: Option<u64>,
     pub search: bool,
     pub retry: bool,
+    /// Ctrl + click: add this chart to the selection or take it out.
+    pub pick: bool,
 }
 
 pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut ChartRt, env: &mut Env) -> Out {
@@ -287,7 +315,8 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
 
     // ---- areas ----
     let painter = ui.painter_at(full);
-    painter.rect_filled(full, 0.0, pal.bg);
+    let round = if pal.glass { 10.0 } else { 0.0 };
+    painter.rect_filled(full, round, pal.bg);
     // Many charts at once, or a phone: less text.
     let small = full.width() < 430.0;
     let axis = if small { AXIS_W - 12.0 } else { AXIS_W };
@@ -325,9 +354,12 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
         down: i.pointer.primary_down(),
         secondary: i.pointer.secondary_pressed(),
         shift: i.modifiers.shift,
+        pick: i.modifiers.command,
+        twice: i.pointer.button_double_clicked(egui::PointerButton::Primary),
         main,
     });
     let mouse = input.mouse;
+    out.pick = env.many && input.pick && input.pressed && resp.is_pointer_button_down_on();
     let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
     let mut hovering = resp.hovered();
     let mut pan = vec2(0.0, 0.0);
@@ -454,11 +486,11 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
 
     // ---- prices and overlay indicators ----
     for &i in &overlays {
-        paint_plots(&mp, &v, &st.indicators[i], &computed[&st.indicators[i].id], false);
+        paint_plots(&mp, &v, &on_paper(&st.indicators[i], &pal), &computed[&st.indicators[i].id], false);
     }
     paint_price(&mp, &v, bars, st.style, up, dn, &pal);
     for &i in &overlays {
-        paint_plots(&mp, &v, &st.indicators[i], &computed[&st.indicators[i].id], true);
+        paint_plots(&mp, &v, &on_paper(&st.indicators[i], &pal), &computed[&st.indicators[i].id], true);
     }
 
     // ---- compared symbols, each on its own scale ----
@@ -489,19 +521,37 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
     }
 
     // ---- drawings ----
-    handle_drawings(ui, &v, st, rt, env, &resp, input);
+    if !out.pick && !take_measure(&v, rt, env, &resp, &input) {
+        handle_drawings(ui, &v, st, rt, env, &resp, input);
+    }
     if !st.hide_drawings {
         let y = |p: f64| v.y(p);
         for d in st.drawings.get(&sym).into_iter().flatten().chain(rt.draft.iter()) {
             let s: Vec<Pos2> = d.pts.iter().map(|p| v.pos(*p)).collect();
             let handles = rt.selected == Some(d.id) || (d.id == 0 && d.tool != Tool::Brush);
-            d.paint(&mp, &s, main, &y, &fmt, handles, pal.bg);
+            if d.tool == Tool::Text {
+                // Words being typed are shown by the text field instead.
+                if rt.typing.is_none_or(|t| t.0 != d.id) {
+                    let b = d.note.paint(&mp, s[0], rgba(d.look.color));
+                    if handles {
+                        stroke_path(&mp, &[b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()], Stroke::new(1.0_f32, pal.accent), 1);
+                    }
+                    rt.notes.insert(d.id, b);
+                }
+                continue;
+            }
+            d.paint(&mp, &s, main, &y, &fmt, handles, pal.solid);
         }
+    }
+
+    if let Some(m) = &rt.measure {
+        let (a, b) = (v.pos(m.from), v.pos(m.to));
+        paint_measure(&mp, a, b, main, m.to.1 >= m.from.1, &distance_text(&v, m.from, m.to, &sym));
     }
 
     // ---- separate panes ----
     for (i, r) in &pane_rects {
-        let ind = &st.indicators[*i];
+        let ind = &on_paper(&st.indicators[*i], &pal);
         let o = &computed[&ind.id];
         let pp = ui.painter_at(*r);
         let (lo, hi) = o.range.unwrap_or_else(|| {
@@ -534,7 +584,7 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
             }
         }
         if let Some(m) = crosshair.filter(|m| r.contains(*m)) {
-            tag(&painter, pos2(inner.right() + 2.0, m.y), Align2::LEFT_CENTER, short(pv.price(m.y)), pal.raised, pal.text);
+            tag(&painter, pos2(inner.right() + 2.0, m.y), Align2::LEFT_CENTER, short(pv.price(m.y)), pal.tag, pal.text);
         }
     }
 
@@ -556,7 +606,7 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
     for d in st.drawings.get(&sym).into_iter().flatten().filter(|d| d.tool == Tool::HLine && !st.hide_drawings) {
         let y = v.y(d.pts[0].1);
         if main.y_range().contains(y) {
-            let c = rgba(d.look.color).to_opaque();
+            let c = opaque(d.look.color);
             tag(&painter, pos2(inner.right() + 2.0, y), Align2::LEFT_CENTER, fmt(d.pts[0].1), c, contrast(c));
         }
     }
@@ -582,13 +632,13 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
         stroke_path(&painter, &[pos2(x, inner.top()), pos2(x, inner.bottom())], s, 1);
         stroke_path(&painter, &[pos2(inner.left(), m.y), pos2(inner.right(), m.y)], s, 1);
         if main.contains(m) {
-            tag(&painter, pos2(inner.right() + 2.0, m.y), Align2::LEFT_CENTER, fmt(v.price(m.y)), pal.raised, pal.text);
+            tag(&painter, pos2(inner.right() + 2.0, m.y), Align2::LEFT_CENTER, fmt(v.price(m.y)), pal.tag, pal.text);
         }
         if n > 0 {
             let f = if tf.intraday() { "%a %-d %b %Y  %H:%M" } else { "%a %-d %b %Y" };
             let text = when(v.time(v.i(m.x).round()), tf.intraday(), f);
             let x = x.max(inner.left() + 70.0).min(inner.right() - 70.0);
-            tag(&painter, pos2(x, inner.bottom() + 3.0), Align2::CENTER_TOP, text, pal.raised, pal.text);
+            tag(&painter, pos2(x, inner.bottom() + 3.0), Align2::CENTER_TOP, text, pal.tag, pal.text);
         }
     }
 
@@ -607,16 +657,155 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
         }
     }
 
-    let facts = Facts { small, tight: full.width() < 620.0, bars, at, computed: &computed, compare: &compare_vals, up, dn };
+    let facts = Facts { small, tight: full.width() < 620.0, bars, at, computed: &computed, compare: &compare_vals, up, dn, status: env.status.as_ref(), active: env.active };
     legend(ui, id, main, &pane_rects, st, &pal, &facts, &mut out);
+    type_text(ui, id, &v, st, rt, env);
     drawing_bar(ui, id, main, st, rt, env);
-    if env.many && env.active {
-        painter.rect_stroke(full.shrink(0.5), 0.0, Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Inside);
+    if env.many && (env.active || env.picked) {
+        let w = if env.active { 2.0_f32 } else { 1.2 };
+        painter.rect_stroke(full.shrink(0.5), round, Stroke::new(w, pal.accent), egui::StrokeKind::Inside);
+        if env.picked && !env.active {
+            painter.rect_filled(full, round, pal.accent.gamma_multiply(0.05));
+        }
+    } else if pal.glass {
+        painter.rect_stroke(full, round, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
     }
     out
 }
 
-/// Tell about Trend Cloud patterns once, when the bar that made them has closed.
+/// White lines would vanish on a light chart.
+fn on_paper<'a>(ind: &'a Indicator, pal: &Palette) -> std::borrow::Cow<'a, Indicator> {
+    if pal.dark || !ind.styles.iter().any(|s| s.color[..3] == [255; 3]) {
+        return std::borrow::Cow::Borrowed(ind);
+    }
+    let mut i = ind.clone();
+    i.styles.iter_mut().filter(|s| s.color[..3] == [255; 3]).for_each(|s| s.color[..3].copy_from_slice(&[50, 54, 66]));
+    std::borrow::Cow::Owned(i)
+}
+
+/// What the measure tool says about the way from one point to another.
+fn distance_text(v: &View, a: (f64, f64), b: (f64, f64), sym: &str) -> Vec<String> {
+    let d = b.1 - a.1;
+    let pct = if a.1 != 0.0 { d / a.1 * 100.0 } else { 0.0 };
+    let sign = if d >= 0.0 { "+" } else { "" };
+    let (i, j) = (v.index(a.0).round(), v.index(b.0).round());
+    let secs = (b.0 - a.0).abs() as i64;
+    let (days, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    let time: Vec<String> = [(days, "d"), (h, "h"), (m, "m")].iter().filter(|x| x.0 > 0).map(|x| format!("{}{}", x.0, x.1)).collect();
+    let bars = (j - i) as i64;
+    let mut out = vec![
+        format!("{sign}{} ({pct:+.2}%)", fmt_like(sym, d, b.1)),
+        format!("{bars} {}{}", if bars.abs() == 1 { "bar" } else { "bars" }, if time.is_empty() { String::new() } else { format!(", {}{}", if bars < 0 { "-" } else { "" }, time.join(" ")) }),
+    ];
+    let n = v.c.len() as f64;
+    let (from, to) = (i.min(j).clamp(0.0, n) as usize, (i.max(j) + 1.0).clamp(0.0, n) as usize);
+    let vol: f64 = v.c[from..to].iter().map(|c| c.v).sum();
+    if vol > 0.0 {
+        out.push(format!("Vol {}", fmt_vol(vol)));
+    }
+    out
+}
+
+/// The measure tool. Returns true when it used the mouse. Like on TradingView: Shift + click starts,
+/// the next click fixes the end, and one more takes it away. Dragging works as well.
+fn take_measure(v: &View, rt: &mut ChartRt, env: &mut Env, resp: &egui::Response, i: &DrawInput) -> bool {
+    let press = resp.is_pointer_button_down_on() && i.pressed;
+    let in_hand = *env.tool == Some(Tool::Measure);
+    if !env.active && !press {
+        rt.measure = None;
+    }
+    let Some(m) = i.mouse.filter(|_| !v.c.is_empty()) else { return in_hand || rt.measuring() };
+    if in_hand && resp.hovered() {
+        resp.ctx.set_cursor_icon(CursorIcon::Crosshair);
+    }
+    if i.secondary && resp.hovered() && (in_hand || rt.measuring()) {
+        rt.measure = None;
+        *env.tool = None;
+        return true;
+    }
+    let at = v.point(m.clamp(i.main.min, i.main.max), true, env.set.magnet);
+    match &mut rt.measure {
+        Some(k) if k.live => {
+            k.to = at;
+            if press || (i.released && m.distance(rt.press) > 6.0) {
+                k.live = false;
+                if in_hand {
+                    *env.tool = None;
+                }
+            }
+            true
+        }
+        Some(_) if press && !i.shift && !in_hand => {
+            rt.measure = None;
+            true
+        }
+        _ if press && (in_hand || (i.shift && env.tool.is_none())) => {
+            rt.selected = None;
+            rt.typing = None;
+            rt.press = m;
+            rt.measure = Some(Measure { from: at, to: at, live: true });
+            true
+        }
+        _ => in_hand,
+    }
+}
+
+/// The field for the words of a text drawing, right where they will stand.
+fn type_text(ui: &mut Ui, id: Id, v: &View, st: &mut ChartState, rt: &mut ChartRt, env: &Env) {
+    let Some((which, fresh)) = rt.typing else { return };
+    let before = st.list().len();
+    let Some(d) = st.drawings.get_mut(&st.sym.symbol).and_then(|l| l.iter_mut().find(|d| d.id == which)) else {
+        rt.typing = None;
+        return;
+    };
+    let at = v.pos(d.pts[0]);
+    let col = rgba(d.look.color);
+    let note = d.note.clone();
+    let back = note.back.map_or(env.pal.solid.gamma_multiply(0.85), rgba);
+    let r = egui::Area::new(id.with("type")).order(egui::Order::Middle).fixed_pos(at).constrain_to(v.r).show(ui.ctx(), |ui| {
+        let mut lay = |ui: &Ui, t: &dyn egui::TextBuffer, _: f32| {
+            let mut j = note.job(t.as_str(), col);
+            j.halign = egui::Align::LEFT;
+            ui.fonts_mut(|f| f.layout_job(j))
+        };
+        let wide = ui.fonts_mut(|f| f.layout_job(note.job(&d.note.text, col))).rect.width();
+        ui.add(
+            egui::TextEdit::multiline(&mut d.note.text)
+                .desired_rows(1)
+                .desired_width((wide + note.size).max(note.size * 5.0))
+                .margin(PAD)
+                .background_color(back)
+                .hint_text(RichText::new("Text").size(note.size))
+                .layouter(&mut lay),
+        )
+    });
+    if fresh {
+        // Letting go of the mouse would take the focus away again, so wait for that.
+        r.inner.request_focus();
+        let busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        rt.typing = Some((which, busy));
+    } else if r.inner.lost_focus() && !egui::Popup::is_any_open(ui.ctx()) {
+        // A click on the format bar is not the end of typing.
+        let on_bar = ui.input(|i| i.pointer.interact_pos()).zip(egui::AreaState::load(ui.ctx(), id.with("bar"))).is_some_and(|(m, a)| a.rect().contains(m));
+        if on_bar && ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+            rt.typing = Some((which, true));
+        } else {
+            rt.typing = None;
+        }
+    }
+    if rt.typing.is_none() {
+        st.list().retain(|d| d.id != which || !d.note.text.trim().is_empty());
+        if st.list().len() < before {
+            rt.selected = None;
+            // A new text that stayed empty never happened.
+            if rt.undo.last().is_some_and(|u| !u.1.iter().any(|d| d.id == which)) {
+                rt.undo.pop();
+            }
+        }
+    }
+}
+
+/// Tell about Trend Cloud patterns and divergences once, when the bar that made them has closed.
 fn pattern_alerts(st: &ChartState, rt: &mut ChartRt, c: &[Candle], tf: Tf, computed: &HashMap<u64, Rc<Computed>>, notes: &mut Vec<String>) {
     if c.len() < 2 {
         return;
@@ -638,6 +827,16 @@ fn pattern_alerts(st: &ChartState, rt: &mut ChartRt, c: &[Candle], tf: Tf, compu
             }
         }
     }
+    for ind in st.indicators.iter().filter(|i| i.kind == Kind::RsiDivergence && i.flags[rd::F_ALERT]) {
+        for p in &computed[&ind.id].plots {
+            let Plot::Links { l, .. } = p else { continue };
+            for k in l.iter().filter(|k| k.known == closed) {
+                let (side, kind) = (if k.up { "bullish" } else { "bearish" }, if k.hidden { "Hidden " } else { "" });
+                let t = format!("{kind}{side} RSI divergence on {} {}", st.sym.name, tf.label());
+                notes.push(t[..1].to_uppercase() + &t[1..]);
+            }
+        }
+    }
 }
 
 struct DrawInput {
@@ -647,6 +846,8 @@ struct DrawInput {
     down: bool,
     secondary: bool,
     shift: bool,
+    pick: bool,
+    twice: bool,
     main: Rect,
 }
 
@@ -680,6 +881,18 @@ fn handle_drawings(ui: &Ui, v: &View, st: &mut ChartState, rt: &mut ChartRt, env
         return;
     }
     rt.draft = None;
+    if rt.typing.is_some() && !on_main {
+        return;
+    }
+    if i.twice && resp.hovered() {
+        if let Some(id) = st.list().iter().rev().find(|d| d.tool == Tool::Text && !d.locked && rt.notes.get(&d.id).is_some_and(|b| b.contains(m))).map(|d| d.id) {
+            rt.remember(st);
+            rt.selected = Some(id);
+            rt.typing = Some((id, true));
+            rt.drag = None;
+            return;
+        }
+    }
 
     // Selecting and moving. Fingers need more room than a mouse.
     let reach = if cfg!(target_os = "android") { 2.2 } else { 1.0 };
@@ -687,12 +900,15 @@ fn handle_drawings(ui: &Ui, v: &View, st: &mut ChartState, rt: &mut ChartRt, env
     let y = |p: f64| v.y(p);
     if rt.drag.is_none() && resp.hovered() && !st.hide_drawings {
         let handle = rt.selected.and_then(|id| {
-            let d = st.list().iter().find(|d| d.id == id && !d.locked)?;
+            let d = st.list().iter().find(|d| d.id == id && !d.locked && d.tool != Tool::Text)?;
             let h = d.handles(&screen(d), i.main).iter().position(|h| h.distance(m) < 9.0 * reach)?;
             Some((id, (d.tool != Tool::Brush).then_some(h)))
         });
         let hit = handle.or_else(|| {
-            let near = st.list().iter().rev().map(|d| (d.id, d.distance(&screen(d), i.main, &y, m) - d.look.width / 2.0));
+            let near = st.list().iter().rev().map(|d| match d.tool {
+                Tool::Text => (d.id, rt.notes.get(&d.id).map_or(f32::MAX, |b| b.distance_to_pos(m))),
+                _ => (d.id, d.distance(&screen(d), i.main, &y, m) - d.look.width / 2.0),
+            });
             near.filter(|x| x.1 < 6.0 * reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| (x.0, None))
         });
         ui.ctx().set_cursor_icon(if hit.is_some() { CursorIcon::PointingHand } else { CursorIcon::Crosshair });
@@ -773,7 +989,7 @@ fn draw_new(v: &View, st: &mut ChartState, rt: &mut ChartRt, env: &mut Env, tool
     } else if on_main {
         rt.selected = None;
         rt.press = m;
-        rt.draft = Some(Drawing::new(tool, env.set.look.clone(), at));
+        rt.draft = Some(fresh(tool, env.set, at));
         done = tool.points() == 1;
     }
     if done {
@@ -781,13 +997,26 @@ fn draw_new(v: &View, st: &mut ChartState, rt: &mut ChartRt, env: &mut Env, tool
         rt.remember(st);
         d.id = st.take_id();
         // The brush stays in hand, as on TradingView; other tools are put away unless pinned.
-        if !brush && !env.set.keep_tool {
+        if !brush && (!env.set.keep_tool || tool == Tool::Text) {
             *env.tool = None;
             rt.selected = Some(d.id);
+        }
+        if tool == Tool::Text {
+            rt.typing = Some((d.id, true));
         }
         st.hide_drawings = false;
         st.list().push(d);
     }
+}
+
+/// A new drawing in the last used style.
+fn fresh(tool: Tool, set: &Settings, at: (f64, f64)) -> Drawing {
+    let text = tool == Tool::Text;
+    let mut d = Drawing::new(tool, if text { Look { color: set.text_color, ..Default::default() } } else { set.look.clone() }, at);
+    if text {
+        d.note = set.note.clone();
+    }
+    d
 }
 
 /// The floating bar with colour, thickness and so on, for the selected drawing or the tool in hand.
@@ -796,7 +1025,8 @@ fn drawing_bar(ui: &mut Ui, id: Id, main: Rect, st: &mut ChartState, rt: &mut Ch
         return;
     }
     let mut d = match *env.tool {
-        Some(t) => Drawing::new(t, env.set.look.clone(), (0.0, 0.0)),
+        Some(Tool::Measure) => return,
+        Some(t) => fresh(t, env.set, (0.0, 0.0)),
         None => match rt.selected.and_then(|s| st.list().iter().find(|d| d.id == s).cloned()) {
             Some(d) => d,
             None => return,
@@ -808,10 +1038,17 @@ fn drawing_bar(ui: &mut Ui, id: Id, main: Rect, st: &mut ChartState, rt: &mut Ch
         .order(egui::Order::Middle)
         .pivot(Align2::CENTER_TOP)
         .fixed_pos(pos2(main.center().x, main.top() + 30.0))
+        .constrain(true)
+        .default_width((ui.ctx().content_rect().width() - 20.0).min(620.0))
         .show(ui.ctx(), |ui| look_bar(ui, env.pal, &mut d, editing))
         .inner;
     if d != before {
-        env.set.look = d.look.clone(); // the next drawing starts with the same look
+        // The next drawing starts with the same look.
+        if d.tool == Tool::Text {
+            (env.set.text_color, env.set.note) = (d.look.color, Note { text: String::new(), ..d.note.clone() });
+        } else {
+            env.set.look = d.look.clone();
+        }
         if editing {
             let now = ui.input(|i| i.time);
             if now - rt.last_edit > 1.0 {
@@ -824,7 +1061,14 @@ fn drawing_bar(ui: &mut Ui, id: Id, main: Rect, st: &mut ChartState, rt: &mut Ch
         }
     }
     match act {
-        Some(BarAction::Delete) => rt.delete_selected(st),
+        Some(BarAction::Write) => {
+            rt.remember(st);
+            rt.typing = rt.selected.map(|s| (s, true));
+        }
+        Some(BarAction::Delete) => {
+            rt.typing = None;
+            rt.delete_selected(st);
+        }
         Some(BarAction::Clone) => {
             rt.remember(st);
             let shift = (st.y.1 - st.y.0) * 0.04;
@@ -848,18 +1092,25 @@ struct Facts<'a> {
     compare: &'a [Option<f64>],
     up: Color32,
     dn: Color32,
+    status: Option<&'a Status>,
+    active: bool,
 }
 
 impl Facts<'_> {
     fn values(&self, sym: &str, ind: &Indicator, pal: &Palette) -> Vec<(String, Color32)> {
         let (Some(i), Some(o)) = (self.at, self.computed.get(&ind.id)) else { return vec![] };
+        let ind = &*on_paper(ind, pal);
         let mut v = vec![];
         for p in &o.plots {
             match p {
                 Plot::Line { v: l, style, trend } if ind.styles[*style].visible && l.get(i).is_some_and(|x| x.is_finite()) => {
                     let c = trend.as_ref().map_or(*style, |t| if t.0[i] { t.1 } else { t.2 });
                     let text = if ind.kind.def().overlay { fmt_price(sym, l[i]) } else { short(l[i]) };
-                    v.push((*style, text, rgba(ind.styles[c].color).to_opaque()));
+                    v.push((*style, text, opaque(ind.styles[c].color)));
+                }
+                Plot::Heat { v: l, heat, style, colors } if ind.styles[*style].visible && l.get(i).is_some_and(|x| x.is_finite()) => {
+                    let c = colors[if heat[i] < 0.4 { 0 } else if heat[i] <= 0.6 { 1 } else { 2 }];
+                    v.push((*style, short(l[i]), opaque(ind.styles[c].color)));
                 }
                 Plot::Volume { .. } => v.push((0, self.bars.get(i).map_or(String::new(), |b| fmt_vol(b.v)), pal.muted)),
                 _ => {}
@@ -878,11 +1129,12 @@ enum RowAct {
     Remove(u64),
 }
 
-fn indicator_row(ui: &mut Ui, ind: &Indicator, on: bool, vals: Vec<(String, Color32)>, pal: &Palette) -> Option<RowAct> {
+fn indicator_row(ui: &mut Ui, ind: &Indicator, on: bool, narrow: bool, vals: Vec<(String, Color32)>, pal: &Palette) -> Option<RowAct> {
     let mut act = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(ind.title()).size(12.0).color(if on { pal.text } else { pal.muted.gamma_multiply(0.7) }));
+        let title = if narrow { ind.kind.def().name.to_string() } else { ind.title() };
+        ui.label(RichText::new(title).size(12.0).color(if on { pal.text } else { pal.muted.gamma_multiply(0.7) }));
         let (eye, tip) = if on { (ic::EYE, "Hide") } else { (ic::EYE_SLASH, "Show") };
         if icon_button(ui, eye, 14.0, tip, false).clicked() {
             act = Some(RowAct::Toggle(ind.id));
@@ -907,8 +1159,12 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
     let sym = st.sym.symbol.clone();
     let mut act = None;
     let mut drop_compare = None;
+    // No room for long texts or for the values of indicators.
+    let narrow = main.width() < 330.0;
+    let values = |ind: &Indicator| if narrow { vec![] } else { f.values(&sym, ind, pal) };
     let r = Rect::from_min_max(main.min + vec2(10.0, 6.0), pos2(main.right() - 6.0, main.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(r).id_salt(id.with("legend")), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(main));
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.spacing_mut().interact_size.y = 19.0;
         ui.horizontal_wrapped(|ui| {
@@ -917,13 +1173,33 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
             if ui.add(egui::Button::new(t).frame(false)).on_hover_text("Change symbol").clicked() {
                 out.search = true;
             }
+            if let Some(s) = f.status {
+                let c = match s.state {
+                    State::Open => f.up,
+                    State::Extended => Color32::from_rgb(255, 170, 40),
+                    State::Closed => pal.muted,
+                };
+                // Small charts show the words only on the chosen one.
+                let words = !f.tight || f.active;
+                let short = match s.state {
+                    State::Open => "Open",
+                    State::Extended => "Extended",
+                    State::Closed => "Closed",
+                };
+                let text = if words { format!(" {}", if narrow { short } else { &s.text }) } else { String::new() };
+                let g = ui.painter().layout_no_wrap(text, FontId::proportional(12.0), c);
+                let (b, resp) = ui.allocate_exact_size(vec2(g.size().x + 12.0, 19.0), Sense::hover());
+                ui.painter().circle_filled(pos2(b.left() + 5.0, b.center().y), 3.5, c);
+                ui.painter().galley(pos2(b.left() + 8.0, b.center().y - g.size().y / 2.0), g, c);
+                resp.on_hover_text(format!("{}\nTimes are in your own time zone. Holidays are only known on the day itself.", s.text));
+            }
             if let Some((i, b)) = f.at.and_then(|i| f.bars.get(i).map(|b| (i, b))) {
                 let prev = if i > 0 { f.bars[i - 1].c } else { b.o };
                 let c = if b.c >= b.o { f.up } else { f.dn };
                 ui.spacing_mut().item_spacing.x = 3.0;
                 // Small charts only have room for the change; the price is on the scale.
                 let all = [("O", b.o), ("H", b.h), ("L", b.l), ("C", b.c)];
-                for (k, x) in all.iter().filter(|_| !f.small) {
+                for (k, x) in all.iter().filter(|_| !f.small && !(f.tight && f.active)) {
                     ui.label(RichText::new(*k).size(12.0).color(pal.muted));
                     ui.label(RichText::new(fmt_price(&sym, *x)).size(12.0).color(c));
                     ui.add_space(3.0);
@@ -951,7 +1227,7 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
                     drop_compare = Some(k);
                 }
                 if let Some(Some(v)) = f.compare.get(k) {
-                    ui.label(RichText::new(fmt_price(&c.sym.symbol, *v)).size(12.0).color(rgba(c.color).to_opaque()));
+                    ui.label(RichText::new(fmt_price(&c.sym.symbol, *v)).size(12.0).color(opaque(c.color)));
                 }
             });
         }
@@ -959,7 +1235,7 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
             // Indicators with their own pane carry the title there while it is on screen.
             if !panes.iter().any(|p| p.0 == i) {
                 let on = ind.visible && !st.hide_indicators;
-                act = act.or(indicator_row(ui, ind, on, f.values(&sym, ind, pal), pal));
+                act = act.or(indicator_row(ui, ind, on, narrow, values(ind), pal));
             }
         }
     });
@@ -967,8 +1243,9 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
         let ind = &st.indicators[*i];
         let r = Rect::from_min_max(r.min + vec2(10.0, 4.0), r.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(r).id_salt(id.with(("pane-legend", ind.id))), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(r));
             ui.spacing_mut().interact_size.y = 19.0;
-            act = act.or(indicator_row(ui, ind, true, f.values(&sym, ind, pal), pal));
+            act = act.or(indicator_row(ui, ind, true, narrow, values(ind), pal));
         });
     }
     if let Some(k) = drop_compare {
@@ -1005,6 +1282,16 @@ mod tests {
         assert!(st.list().is_empty());
         rt.step(&mut st, false);
         assert_eq!(st.list().len(), 1);
+    }
+
+    #[test]
+    fn measuring_counts_price_bars_time_and_volume() {
+        let c: Vec<Candle> = (0..50).map(|i| Candle { t: i * 3600, o: 1.0, h: 1.0, l: 1.0, c: 1.0, v: 10.0 }).collect();
+        let v = View { r: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0)), c: &c, tf: Tf::H1, right: 49.0, sp: 8.0, lo: 0.0, hi: 200.0, log: false };
+        let t = distance_text(&v, (3600.0 * 10.0, 100.0), (3600.0 * 40.0, 110.0), "AAPL");
+        assert_eq!(t, ["+10.00 (+10.00%)", "30 bars, 1d 6h", "Vol 310"]);
+        let t = distance_text(&v, (3600.0 * 40.0, 100.0), (3600.0 * 39.0, 75.0), "AAPL");
+        assert_eq!(t[..2], ["-25.00 (-25.00%)", "-1 bar, -1h"]);
     }
 
     #[test]

@@ -29,9 +29,17 @@ pub const ACCENTS: [(&str, [u8; 3]); 8] = [
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub dark: bool,
+    /// Panels are see-through cards.
+    pub glass: bool,
+    /// Covers the whole window, behind everything.
+    pub base: Color32,
+    /// For menus, dialogs and labels that lie on top of something.
+    pub solid: Color32,
     pub bg: Color32,
     pub panel: Color32,
     pub raised: Color32,
+    /// Labels on the scales.
+    pub tag: Color32,
     pub border: Color32,
     pub grid: Color32,
     pub text: Color32,
@@ -84,15 +92,56 @@ fn readable(a: [u8; 3], dark: bool) -> Color32 {
     Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8)
 }
 
+fn g3(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
 impl Palette {
     pub fn new(dark: bool, accent: [u8; 3]) -> Self {
         let g = Color32::from_rgb;
         let accent = readable(accent, dark);
         let on_accent = if luma([accent.r(), accent.g(), accent.b()].map(f32::from)) > 150.0 { Color32::BLACK } else { Color32::WHITE };
         if dark {
-            Self { dark, bg: g(15, 17, 22), panel: g(22, 25, 32), raised: g(36, 40, 50), border: g(44, 48, 59), grid: g(27, 30, 38), text: g(220, 223, 230), muted: g(137, 143, 157), accent, on_accent }
+            Self { dark, glass: false, base: g(22, 25, 32), solid: g(22, 25, 32), bg: g(15, 17, 22), panel: g(22, 25, 32), raised: g(36, 40, 50), tag: g(52, 55, 66), border: g(44, 48, 59), grid: g(27, 30, 38), text: g(220, 223, 230), muted: g(137, 143, 157), accent, on_accent }
         } else {
-            Self { dark, bg: g(255, 255, 255), panel: g(246, 247, 250), raised: g(230, 233, 240), border: g(216, 220, 229), grid: g(240, 242, 246), text: g(24, 28, 38), muted: g(98, 105, 120), accent, on_accent }
+            Self { dark, glass: false, base: g(246, 247, 250), solid: g(246, 247, 250), bg: g(255, 255, 255), panel: g(246, 247, 250), raised: g(230, 233, 240), tag: g(220, 224, 232), border: g(216, 220, 229), grid: g(240, 242, 246), text: g(24, 28, 38), muted: g(98, 105, 120), accent, on_accent }
+        }
+    }
+
+    /// The same colours as thin layers over whatever is behind the window. `see` runs from 0 to 1.
+    pub fn glassy(mut self, see: f32) -> Self {
+        let a = |c: [u8; 3], a: f32| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (a * 255.0) as u8);
+        let keep = 1.0 - see.clamp(0.0, 1.0);
+        self.glass = true;
+        if self.dark {
+            self.base = a([20, 20, 26], keep * 0.95);
+            self.panel = a([255, 255, 255], 0.035);
+            self.bg = a([8, 8, 14], 0.12 + keep * 0.3);
+            self.border = a([255, 255, 255], 0.11);
+            self.grid = a([255, 255, 255], 0.05);
+            self.raised = a([255, 255, 255], 0.09);
+            self.solid = a([32, 32, 39], 0.97);
+            self.muted = g3(158, 162, 174);
+        } else {
+            self.base = a([240, 242, 247], keep * 0.95);
+            self.panel = a([255, 255, 255], 0.45);
+            self.bg = a([255, 255, 255], 0.5 + keep * 0.3);
+            self.border = a([0, 0, 0], 0.13);
+            self.grid = a([0, 0, 0], 0.06);
+            self.raised = a([0, 0, 0], 0.07);
+            self.solid = a([249, 250, 252], 0.98);
+            self.muted = g3(84, 90, 104);
+        }
+        self
+    }
+
+    /// The background of a part of the window.
+    pub fn card(&self, x: i8, y: i8) -> egui::Frame {
+        let f = egui::Frame::new().fill(self.panel).inner_margin(egui::Margin::symmetric(x, y));
+        if self.glass {
+            f.stroke(Stroke::new(1.0_f32, self.border)).corner_radius(10).outer_margin(3)
+        } else {
+            f
         }
     }
 
@@ -102,8 +151,8 @@ impl Palette {
         let mut v = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         v.override_text_color = None;
         v.panel_fill = self.panel;
-        v.window_fill = self.panel;
-        v.extreme_bg_color = self.bg;
+        v.window_fill = self.solid;
+        v.extreme_bg_color = if !self.glass { self.bg } else if self.dark { g3(20, 20, 25) } else { Color32::WHITE };
         v.faint_bg_color = self.raised;
         v.window_stroke = Stroke::new(1.0_f32, self.border);
         v.window_corner_radius = CornerRadius::same(8);
@@ -115,7 +164,7 @@ impl Palette {
         let r = CornerRadius::same(5);
         let w = &mut v.widgets;
         for (s, fill, line, text) in [
-            (&mut w.noninteractive, self.panel, self.border, self.text),
+            (&mut w.noninteractive, self.solid, self.border, self.text),
             (&mut w.inactive, self.raised, self.border, self.text),
             (&mut w.hovered, self.raised, self.accent, self.text),
             (&mut w.active, self.raised, self.accent, self.text),
@@ -165,7 +214,28 @@ pub fn fonts(ctx: &egui::Context) {
         f.font_data.insert("roboto".into(), FontData::from_owned(b).into());
         f.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "roboto".into());
     }
+    f.font_data.insert("icons-fill".into(), egui_phosphor::Variant::Fill.font_data().into());
+    f.families.insert(FontFamily::Name("icons-fill".into()), vec!["icons-fill".into()]);
+    // Text drawings come in bold, with the normal letters where a system has no bold file.
+    #[cfg(windows)]
+    let bold = std::env::var("WINDIR").map(|d| format!(r"{d}\Fonts\segoeuib.ttf")).unwrap_or_default();
+    #[cfg(not(windows))]
+    let bold = "/system/fonts/Roboto-Bold.ttf";
+    let mut list = f.families[&FontFamily::Proportional].clone();
+    if let Ok(b) = std::fs::read(bold) {
+        f.font_data.insert("bold".into(), FontData::from_owned(b).into());
+        list.insert(0, "bold".into());
+        REAL_BOLD.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    f.families.insert(bold_family(), list);
     ctx.set_fonts(f);
+}
+
+/// Whether the bold family really is bold; otherwise letters are painted twice.
+pub static REAL_BOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn bold_family() -> FontFamily {
+    FontFamily::Name("bold".into())
 }
 
 #[cfg(test)]
