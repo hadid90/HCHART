@@ -136,7 +136,7 @@ impl Feed {
     pub fn sector(&self, symbol: &str) {
         let symbol = symbol.to_string();
         self.spawn(move |a, tx| {
-            let Ok(v) = get(a, &format!("{YAHOO}/v1/finance/search?q={}&quotesCount=5&newsCount=0", enc(&symbol))) else { return };
+            let v = get(a, &format!("{YAHOO}/v1/finance/search?q={}&quotesCount=8&newsCount=0", enc(&symbol))).unwrap_or_default();
             let hit = v["quotes"].as_array().into_iter().flatten().find(|q| q["symbol"] == symbol.as_str());
             let sector = hit.and_then(|q| q["sectorDisp"].as_str()).unwrap_or("").to_string();
             let _ = tx.send(Msg::Sector { symbol, sector });
@@ -615,6 +615,12 @@ mod tests {
         });
         for sym in ["GC=F", "2222.SR", "AAPL", BTC_DOM, TOTAL3, FED] {
             println!("{:?}", fetch_quote(&f.agent, sym).unwrap());
+        }
+        let (f2, rx) = Feed::new(Default::default());
+        f2.sector("AAPL");
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Msg::Sector { symbol, sector }) => assert_eq!((symbol.as_str(), sector.as_str()), ("AAPL", "Technology")),
+            _ => panic!("no sector"),
         }
         assert!(fetch_coins(&f.agent).unwrap().len() > 250);
         assert!(coinbase_products(&f.agent).unwrap().len() > 100);

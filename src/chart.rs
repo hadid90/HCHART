@@ -606,7 +606,7 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
         }
     }
 
-    let facts = Facts { small, bars, at, computed: &computed, compare: &compare_vals, up, dn };
+    let facts = Facts { small, tight: full.width() < 620.0, bars, at, computed: &computed, compare: &compare_vals, up, dn };
     legend(ui, id, main, &pane_rects, st, &pal, &facts, &mut out);
     drawing_bar(ui, id, main, st, rt, env);
     if env.many && env.active {
@@ -839,6 +839,7 @@ fn drawing_bar(ui: &mut Ui, id: Id, main: Rect, st: &mut ChartState, rt: &mut Ch
 /// What the legend reports on.
 struct Facts<'a> {
     small: bool,
+    tight: bool,
     bars: &'a [Candle],
     at: Option<usize>,
     computed: &'a HashMap<u64, Rc<Computed>>,
@@ -909,7 +910,7 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.spacing_mut().interact_size.y = 19.0;
         ui.horizontal_wrapped(|ui| {
-            let name = if f.small && st.sym.name.len() > 22 { &st.sym.symbol } else { &st.sym.name };
+            let name = if f.small && st.sym.name.len() > 13 { ticker(&st.sym.symbol) } else { st.sym.name.clone() };
             let t = RichText::new(format!("{name}  ·  {}", st.data_tf().label())).size(if f.small { 13.0 } else { 14.5 }).strong().color(pal.text);
             if ui.add(egui::Button::new(t).frame(false)).on_hover_text("Change symbol").clicked() {
                 out.search = true;
@@ -918,18 +919,17 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
                 let prev = if i > 0 { f.bars[i - 1].c } else { b.o };
                 let c = if b.c >= b.o { f.up } else { f.dn };
                 ui.spacing_mut().item_spacing.x = 3.0;
+                // Small charts only have room for the change; the price is on the scale.
                 let all = [("O", b.o), ("H", b.h), ("L", b.l), ("C", b.c)];
-                for (k, x) in &all[if f.small { 3 } else { 0 }..] {
-                    if !f.small {
-                        ui.label(RichText::new(*k).size(12.0).color(pal.muted));
-                    }
+                for (k, x) in all.iter().filter(|_| !f.small) {
+                    ui.label(RichText::new(*k).size(12.0).color(pal.muted));
                     ui.label(RichText::new(fmt_price(&sym, *x)).size(12.0).color(c));
                     ui.add_space(3.0);
                 }
                 let d = b.c - prev;
                 let pct = if prev != 0.0 { d / prev * 100.0 } else { 0.0 };
                 let sign = if d >= 0.0 { "+" } else { "" };
-                let text = if f.small { format!("{pct:+.2}%") } else { format!("{sign}{} ({pct:+.2}%)", fmt_like(&sym, d, b.c)) };
+                let text = if f.tight { format!("{pct:+.2}%") } else { format!("{sign}{} ({pct:+.2}%)", fmt_like(&sym, d, b.c)) };
                 ui.label(RichText::new(text).size(12.0).color(if d >= 0.0 { f.up } else { f.dn }));
             }
             if st.tf != st.data_tf() {

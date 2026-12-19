@@ -269,7 +269,7 @@ impl App {
                 Msg::Note(t) => self.toast(ctx, t, 6.0),
                 Msg::Import(r) => match r.and_then(|text| Store::parse(&text).map(|s| (text, s))) {
                     Ok((text, s)) => {
-                        let about = format!("Replace everything in this app with the file? It holds {} watchlists and {} saved charts.\nWhat you have now is kept in a backup file.", s.lists.len(), s.saved.len());
+                        let about = format!("Replace everything in this app with the file? Watchlists in it: {}. Saved charts: {}.\nWhat you have now is kept in a backup file.", s.lists.len(), s.saved.len());
                         self.import = text;
                         self.dialog = Some(Dialog::Confirm { text: about, act: Confirm::Import });
                     }
@@ -913,7 +913,7 @@ impl App {
         };
         w.show(ctx, |ui| {
             ui.set_min_width(300.0);
-            ui.set_max_width(ctx.content_rect().width() - 30.0);
+            ui.set_max_width((ctx.content_rect().width() - 34.0).min(460.0));
             keep = match &mut d {
                 Dialog::Search { .. } => self.search_ui(ui, &mut d),
                 Dialog::Indicators => self.indicators_ui(ui),
@@ -1285,7 +1285,7 @@ impl App {
         let pal = self.pal;
         let s = &mut self.store.settings;
         let wide = 380.0_f32.min(ui.ctx().content_rect().width() - 34.0);
-        ui.set_min_width(wide);
+        ui.set_width(wide);
         ui.label(RichText::new("Theme").strong());
         ui.horizontal(|ui| {
             for (m, g, n) in [(Mode::Light, ic::SUN, "Light"), (Mode::Dark, ic::MOON, "Dark"), (Mode::System, ic::DESKTOP, "System")] {
@@ -1536,7 +1536,7 @@ impl eframe::App for App {
                     self.market_bar(ui);
                     self.market_row(ui);
                 });
-                self.store.settings.market.height = (r.response.rect.height() - 10.0).round();
+                self.store.settings.market.height = r.response.rect.height().round();
             }
             egui::SidePanel::left("tools").frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| self.tool_bar(ui));
             if self.store.settings.show_watchlist {
@@ -1544,7 +1544,7 @@ impl eframe::App for App {
                 let width = self.store.settings.watch_width.clamp(least, 620.0);
                 let panel = egui::SidePanel::right("watch").frame(bar(8, 6)).default_width(width).width_range(least..=620.0);
                 let r = panel.show(ctx, |ui| self.watchlist(ui)).response.rect;
-                self.store.settings.watch_width = (r.width() - 16.0).round();
+                self.store.settings.watch_width = r.width().round();
             }
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.charts(ui));
         }
