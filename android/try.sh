@@ -4,10 +4,27 @@ mkdir -p shots
 APP=io.github.hadid90.hchart
 shot() { adb exec-out screencap -p > "shots/$1.png"; }
 tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
+adb root
+adb wait-for-device
+adb shell settings put global hide_error_dialogs 1
 adb install -r test.apk
+# A fresh phone is busy for a while; give it time so that it does not look like the app is slow.
+for _ in $(seq 18); do
+  load=$(adb shell cat /proc/loadavg | cut -d. -f1)
+  echo "load $load"
+  [ "$load" -lt 4 ] && break
+  sleep 10
+done
 adb logcat -c
 adb shell am start -W -n $APP/.MainActivity
-sleep 25
+for _ in $(seq 15); do
+  adb logcat -d | grep -q "first frame" && break
+  sleep 4
+done
+PID=$(adb shell pidof $APP)
+adb shell debuggerd -b "$PID" > shots/threads.txt
+adb shell top -b -n 1 -m 12 > shots/top.txt
+sleep 10
 shot 1-chart
 tap 60 190          # drawing tools
 tap 60 400          # trend line
@@ -46,4 +63,5 @@ adb shell pidof $APP > shots/pid.txt || echo "NOT RUNNING" > shots/pid.txt
 cat shots/pid.txt
 adb logcat -d > shots/log.txt
 grep -E "FATAL|panicked|AndroidRuntime: |RustStdoutStderr|backtrace" shots/log.txt | head -40 || true
-grep -q "NOT RUNNING" shots/pid.txt && exit 1 || exit 0
+grep -q "NOT RUNNING" shots/pid.txt && exit 1
+grep "first frame" shots/log.txt

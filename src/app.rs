@@ -1502,6 +1502,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "android")]
+        if ctx.cumulative_frame_nr() == 0 {
+            eprintln!("first frame");
+        }
         let now = ctx.input(|i| i.time);
         self.receive(ctx);
         self.poll(now);

@@ -24,7 +24,12 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     platform::init(app.clone());
     let (store, warning) = store::Store::load();
     let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
-    let _ = eframe::run_native("HChart", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, store, warning)))));
+    eprintln!("HChart {} starts", env!("CARGO_PKG_VERSION"));
+    let r = eframe::run_native("HChart", options, Box::new(|cc| {
+        eprintln!("window ready");
+        Ok(Box::new(app::App::new(cc, store, warning)))
+    }));
+    eprintln!("HChart ends: {r:?}");
 }
 
 pub fn run() -> eframe::Result {
