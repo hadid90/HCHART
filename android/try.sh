@@ -39,6 +39,11 @@ tap 60 400          # trend line
 adb shell input swipe 400 1300 800 900 600
 sleep 1
 shot 2-drawing
+tap 60 643          # horizontal line
+tap 700 1800 1
+adb shell input swipe 650 1050 650 1250 600   # move the trend line
+sleep 1
+shot 2-moved
 tap 400 2240 6      # watchlist
 shot 3-watchlist
 tap 945 181 3       # add a symbol

@@ -318,7 +318,8 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
     // ---- mouse: the areas come first, so buttons added later win the clicks ----
     let resp = ui.interact(main, id.with("main"), Sense::click_and_drag());
     let input = ui.input(|i| DrawInput {
-        mouse: i.pointer.latest_pos(),
+        // A finger has no position any more once it lifts, but that last one ends a drawing.
+        mouse: i.pointer.latest_pos().or(i.pointer.interact_pos()),
         pressed: i.pointer.primary_pressed(),
         released: i.pointer.primary_released(),
         down: i.pointer.primary_down(),
@@ -680,18 +681,19 @@ fn handle_drawings(ui: &Ui, v: &View, st: &mut ChartState, rt: &mut ChartRt, env
     }
     rt.draft = None;
 
-    // Selecting and moving.
+    // Selecting and moving. Fingers need more room than a mouse.
+    let reach = if cfg!(target_os = "android") { 2.2 } else { 1.0 };
     let screen = |d: &Drawing| -> Vec<Pos2> { d.pts.iter().map(|p| v.pos(*p)).collect() };
     let y = |p: f64| v.y(p);
     if rt.drag.is_none() && resp.hovered() && !st.hide_drawings {
         let handle = rt.selected.and_then(|id| {
             let d = st.list().iter().find(|d| d.id == id && !d.locked)?;
-            let h = d.handles(&screen(d), i.main).iter().position(|h| h.distance(m) < 9.0)?;
+            let h = d.handles(&screen(d), i.main).iter().position(|h| h.distance(m) < 9.0 * reach)?;
             Some((id, (d.tool != Tool::Brush).then_some(h)))
         });
         let hit = handle.or_else(|| {
             let near = st.list().iter().rev().map(|d| (d.id, d.distance(&screen(d), i.main, &y, m) - d.look.width / 2.0));
-            near.filter(|x| x.1 < 6.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| (x.0, None))
+            near.filter(|x| x.1 < 6.0 * reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| (x.0, None))
         });
         ui.ctx().set_cursor_icon(if hit.is_some() { CursorIcon::PointingHand } else { CursorIcon::Crosshair });
         if on_main {
