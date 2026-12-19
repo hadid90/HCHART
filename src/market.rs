@@ -122,10 +122,24 @@ fn news(a: &ureq::Agent) -> Res<Vec<News>> {
         ("Cointelegraph", "https://cointelegraph.com/rss"),
         ("Decrypt", "https://decrypt.co/feed"),
     ];
-    let mut all: Vec<News> = std::thread::scope(|s| {
-        let jobs: Vec<_> = feeds.iter().map(|(n, u)| s.spawn(move || data::bytes(a, u).map(|b| rss(&String::from_utf8_lossy(&b), n)))).collect();
-        jobs.into_iter().filter_map(|j| j.join().ok()?.ok()).flatten().collect()
-    });
+    // One site that hangs must not hold up the others: after a few seconds, go with what is there.
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (name, url) in feeds {
+        let (a, tx) = (a.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(data::bytes(&a, url).map(|b| rss(&String::from_utf8_lossy(&b), name)).unwrap_or_default());
+        });
+    }
+    drop(tx);
+    let start = std::time::Instant::now();
+    let mut all: Vec<News> = Vec::new();
+    loop {
+        let limit = std::time::Duration::from_secs(if all.is_empty() { 25 } else { 5 });
+        match rx.recv_timeout(limit.saturating_sub(start.elapsed())) {
+            Ok(n) => all.extend(n),
+            Err(_) => break,
+        }
+    }
     all.sort_by_key(|n| -n.t);
     let mut seen = std::collections::HashSet::new();
     // Career and shopping advice does not move markets.
