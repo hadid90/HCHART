@@ -2,7 +2,11 @@
 
 A light charting app for Windows and Android, written in Rust. It draws its own window and does not use a browser or Edge.
 
-![HChart on Windows](assets/screenshot.png)
+![HChart on Windows: gold with Trend Cloud and RSI Divergence, next to Bitcoin and Ethereum](assets/screenshot.png)
+
+| Change several charts at once | Light theme |
+| --- | --- |
+| ![Three charts selected, with the bar that changes them together](assets/screenshot-select.png) | ![The same window in the light theme](assets/screenshot-light.png) |
 
 <img src="assets/android.png" width="760" alt="HChart on Android: lists, chart, market and the home screen widget">
 
