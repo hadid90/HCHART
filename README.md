@@ -134,3 +134,9 @@ For each new version, raise the number in `Cargo.toml` and run `cargo test -- --
 | `src/platform.rs` | What differs between Windows and Android |
 | `src/theme.rs` | Themes |
 | `android/` | Android manifest, icons and the Java part with the widget |
+
+## Feedback and license
+
+Ideas and problems are welcome in [Issues](https://github.com/hadid90/HCHART/issues).
+
+HChart is open source under the [MIT License](LICENSE).
