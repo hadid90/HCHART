@@ -49,6 +49,8 @@ pub(crate) enum Dialog {
     Confirm { text: String, act: Confirm },
     Settings,
     About,
+    /// What a phone has no room for above the chart.
+    More,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +79,8 @@ struct Ask {
 pub struct App {
     pub(crate) store: Store,
     saved_text: String,
+    /// What the Android widget shows of the settings, as last saved.
+    widget_text: String,
     next_save: f64,
     pub(crate) feed: Feed,
     rx: Receiver<Msg>,
@@ -98,8 +102,8 @@ pub struct App {
     pub(crate) market: Market,
     fed: Vec<FedMove>,
     fed_asked: bool,
-    rts: Vec<ChartRt>,
-    tool: Option<Tool>,
+    pub(crate) rts: Vec<ChartRt>,
+    pub(crate) tool: Option<Tool>,
     pub(crate) dialog: Option<Dialog>,
     /// A picked settings file that waits for a yes.
     import: String,
@@ -107,13 +111,21 @@ pub struct App {
     toasts: Vec<(String, f64)>,
     pub(crate) pal: Palette,
     theme_checked: f64,
-    charts_rect: Rect,
+    pub(crate) charts_rect: Rect,
     /// A narrow screen shows one page at a time.
     pub(crate) phone: bool,
-    page: Page,
-    tools_open: bool,
+    pub(crate) page: Page,
+    /// Where the back arrow of a chart leads.
+    pub(crate) came_from: Page,
+    pub(crate) market_tab: crate::phone::Tab,
+    pub(crate) moving: crate::phone::Moving,
+    pub(crate) tools_open: bool,
     /// Charts that change together; only counts with two or more.
-    picked: BTreeSet<usize>,
+    pub(crate) picked: BTreeSet<usize>,
+    /// The one chart window that is shown alone.
+    pub(crate) solo: Option<usize>,
+    /// This frame changed the selected charts one by one, so nothing is passed on.
+    pub(crate) apart: bool,
     #[cfg(windows)]
     glass: Option<crate::glass::Glass>,
     /// Whether the desktop shows through the window.
@@ -252,7 +264,7 @@ fn mirror(before: &[Indicator], after: &[Indicator], other: &mut ChartState) {
 
 impl App {
     /// The charts that change together with the active one.
-    fn group(&self) -> Vec<usize> {
+    pub(crate) fn group(&self) -> Vec<usize> {
         let w = &self.store.work;
         let g: Vec<usize> = self.picked.iter().copied().filter(|i| *i < w.layout.count()).collect();
         if g.len() > 1 && g.contains(&w.active) { g } else { vec![] }
@@ -264,6 +276,9 @@ impl App {
 
     /// Whatever changed on one chart of the group since the snapshot happens on the others too.
     fn share(&mut self, before: &[(usize, Common)]) {
+        if std::mem::take(&mut self.apart) {
+            return;
+        }
         let g = self.group();
         if g.len() != before.len() || g.iter().zip(before).any(|(a, b)| *a != b.0) {
             return;
@@ -287,6 +302,7 @@ impl App {
         let mut app = Self {
             store,
             saved_text: String::new(),
+            widget_text: String::new(),
             next_save: 0.0,
             feed,
             rx,
@@ -316,9 +332,14 @@ impl App {
             theme_checked: -1e9,
             charts_rect: Rect::NOTHING,
             phone: false,
-            page: Page::Chart,
+            page: Page::Watch,
+            came_from: Page::Watch,
+            market_tab: Default::default(),
+            moving: Default::default(),
             tools_open: false,
             picked: BTreeSet::new(),
+            solo: None,
+            apart: false,
             #[cfg(windows)]
             glass: crate::glass::Glass::new(cc),
             clear: false,
@@ -334,7 +355,7 @@ impl App {
         &mut self.store.work.charts[i]
     }
 
-    fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>, secs: f64) {
+    pub(crate) fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         self.toasts.push((text.into(), ctx.input(|i| i.time) + secs));
     }
 
@@ -587,8 +608,16 @@ impl App {
                 }
             }
         }
-        let panels = self.store.settings.market.clone();
+        let mut panels = self.store.settings.market.clone();
         let market = if self.phone { self.page == Page::Market } else { panels.show };
+        if self.phone {
+            // The phone has a tab for each of these.
+            (panels.mood, panels.news, panels.events, panels.trending, panels.gainers, panels.losers) = (true, true, true, true, true, true);
+            panels.stocks = self.market_tab == crate::phone::Tab::Stocks;
+            if market {
+                want.extend(crate::phone::MAIN.map(|m| m.0.to_string()));
+            }
+        }
         if market && panels.mood {
             want.insert("^VIX".into());
         }
@@ -628,10 +657,21 @@ impl App {
     }
 
     fn save_if_changed(&mut self, ctx: &egui::Context) {
+        self.keep_open_chart();
         let Ok(text) = serde_json::to_string(&self.store) else { return };
         if text != self.saved_text {
             match Store::save(&text) {
-                Ok(()) => self.saved_text = text,
+                Ok(()) => {
+                    self.saved_text = text;
+                    if cfg!(target_os = "android") {
+                        let s = &self.store.settings;
+                        let now = serde_json::to_string(&(&self.store.lists, s.mode, s.accent, s.up, s.down)).unwrap_or_default();
+                        if now != self.widget_text {
+                            self.widget_text = now;
+                            platform::lists_changed();
+                        }
+                    }
+                }
                 Err(e) => self.toast(ctx, format!("Could not save your settings: {e}"), 10.0),
             }
         }
@@ -647,7 +687,17 @@ impl App {
         }
     }
 
-    fn save_chart(&mut self, ctx: &egui::Context, name: Option<String>) {
+    /// Changes go into the saved chart that is open by themselves.
+    fn keep_open_chart(&mut self) {
+        if self.store.settings.autosave && self.store.open.is_some() && self.changed() {
+            let work = self.store.work.clone();
+            if let Some(s) = self.store.saved.iter_mut().find(|s| Some(&s.name) == self.store.open.as_ref()) {
+                (s.work, s.when) = (work, chrono::Utc::now().timestamp());
+            }
+        }
+    }
+
+    pub(crate) fn save_chart(&mut self, ctx: &egui::Context, name: Option<String>) {
         let Some(name) = name.or_else(|| self.store.open.clone()) else {
             self.dialog = Some(Dialog::Name { what: NameFor::SaveAs, text: String::new(), focus: true });
             return;
@@ -662,7 +712,10 @@ impl App {
         self.save_if_changed(ctx);
     }
 
-    fn go(&mut self, next: Next, ask: bool) {
+    pub(crate) fn go(&mut self, next: Next, ask: bool) {
+        if ask {
+            self.keep_open_chart();
+        }
         if ask && self.changed() {
             self.dialog = Some(Dialog::Unsaved(next));
             return;
@@ -683,11 +736,13 @@ impl App {
         }
         self.rts.clear();
         self.picked.clear();
+        self.solo = None;
         self.tool = None;
         self.dialog = None;
     }
 
     fn set_layout(&mut self, l: Layout) {
+        self.solo = None;
         let w = &mut self.store.work;
         w.layout = l;
         // New charts start on the next watchlist symbols, which is more useful than copies.
@@ -705,6 +760,13 @@ impl App {
 
     pub(crate) fn open_chart(&mut self, s: SymbolRef) {
         self.chart().set_symbol(s);
+        self.show_chart();
+    }
+
+    pub(crate) fn show_chart(&mut self) {
+        if self.page != Page::Chart {
+            self.came_from = self.page;
+        }
         self.page = Page::Chart;
     }
 
@@ -726,13 +788,12 @@ impl App {
             return;
         }
         if back && self.phone && self.dialog.is_none() && self.tool.is_none() {
-            // Like other phone apps: one step back, and out of the app from the chart.
-            if self.page != Page::Chart {
-                self.page = Page::Chart;
-            } else if self.tools_open {
-                self.tools_open = false;
-            } else {
-                platform::leave();
+            // Like other phone apps: one step back, and out of the app from the lists.
+            match self.page {
+                Page::Chart if self.tools_open => self.tools_open = false,
+                Page::Chart => self.page = self.came_from,
+                Page::Market => self.page = Page::Watch,
+                Page::Watch => platform::leave(),
             }
             return;
         }
@@ -763,7 +824,7 @@ impl App {
             }
             if esc {
                 // One step at a time: the selection of charts goes last.
-                if self.tool.is_none() && rt.selected.is_none() && !rt.measuring() {
+                if self.tool.is_none() && rt.selected.is_none() && !rt.measuring() && self.solo.take().is_none() {
                     self.picked.clear();
                 }
                 rt.cancel();
@@ -797,14 +858,10 @@ impl App {
     // ---- panels ----
 
     fn top_bar(&mut self, ui: &mut Ui) {
-        if self.phone {
-            egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal(|ui| self.top_items(ui)));
-        } else {
-            ui.horizontal_wrapped(|ui| self.top_items(ui));
-        }
+        ui.horizontal_wrapped(|ui| self.top_items(ui));
     }
 
-    fn layout_menu(&mut self, ui: &mut Ui) {
+    pub(crate) fn layout_menu(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let now = self.store.work.layout;
         egui::Grid::new("layouts").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
@@ -834,7 +891,7 @@ impl App {
     }
 
     /// Choosing the charts that change together.
-    fn pick_menu(&mut self, ui: &mut Ui) {
+    pub(crate) fn pick_menu(&mut self, ui: &mut Ui) {
         let n = self.store.work.layout.count();
         if n < 2 {
             return;
@@ -842,7 +899,7 @@ impl App {
         let g = self.group();
         let text = if g.is_empty() { format!("{} Select charts", ic::SELECTION_ALL) } else { format!("{} {} of {n} selected", ic::SELECTION_ALL, g.len()) };
         let b = egui::Button::selectable(!g.is_empty(), text);
-        let resp = ui.add(b).on_hover_text("Change several charts at once: indicators, timeframe, style and scale. Ctrl + click on a chart also adds or removes it");
+        let resp = ui.add(b).on_hover_text("Change several charts at once: indicators, timeframe, style and scale. Shift + click on the charts does the same");
         Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(230.0);
             ui.horizontal(|ui| {
@@ -866,18 +923,7 @@ impl App {
             });
             ui.separator();
             if ui.add_enabled(self.group().len() > 1, egui::Button::new("Copy indicators and scale to all selected")).on_hover_text("Give the other selected charts the same indicators, timeframe, style and zoom as the active chart").clicked() {
-                let from = self.chart().clone();
-                for i in self.group().into_iter().filter(|i| *i != self.store.work.active) {
-                    let c = &mut self.store.work.charts[i];
-                    c.set_tf(from.tf);
-                    (c.style, c.log, c.spacing, c.offset, c.auto_y) = (from.style, from.log, from.spacing, from.offset, true);
-                    (c.hide_indicators, c.fed_marks) = (from.hide_indicators, from.fed_marks);
-                    c.indicators.clear();
-                    for ind in &from.indicators {
-                        let id = c.take_id();
-                        c.indicators.push(Indicator { id, ..ind.clone() });
-                    }
-                }
+                self.match_active();
                 ui.close();
             }
             let t = if self.group().is_empty() { "Pick two or more charts. What you then change on one happens on all of them." } else { "Indicators, timeframe, style and scale now change on all selected charts." };
@@ -885,7 +931,8 @@ impl App {
         });
     }
 
-    fn pick(&mut self, i: usize) {
+    pub(crate) fn pick(&mut self, i: usize) {
+        self.solo = None;
         if !self.picked.remove(&i) {
             // The first pick takes the chart you were on along.
             if self.picked.is_empty() {
@@ -905,10 +952,6 @@ impl App {
         let ctx = ui.ctx().clone();
         {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if self.phone && icon_button(ui, ic::PENCIL_SIMPLE_LINE, 19.0, "Drawing tools", self.tools_open).clicked() {
-                self.tools_open = !self.tools_open;
-                self.tool = None;
-            }
             let name = self.chart().sym.name.clone();
             if ui.button(RichText::new(format!("{}  {name}", ic::MAGNIFYING_GLASS)).strong()).on_hover_text("Change symbol (or just start typing)").clicked() {
                 self.open_search(Pick::Symbol, String::new());
@@ -969,6 +1012,7 @@ impl App {
                 if ui.button("Save as...").clicked() {
                     self.dialog = Some(Dialog::Name { what: NameFor::SaveAs, text: String::new(), focus: true });
                 }
+                ui.checkbox(&mut self.store.settings.autosave, "Autosave").on_hover_text("Everything you change on a saved chart, drawings included, is kept without pressing Save");
                 if ui.button("New chart").clicked() {
                     self.go(Next::New, true);
                 }
@@ -989,14 +1033,6 @@ impl App {
             if icon_button(ui, ic::CAMERA, 17.0, "Save a picture of the chart", false).clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new("picture")));
             }
-            if !self.phone {
-                let s = &mut self.store.settings;
-                for (on, icon, tip) in [(&mut s.show_watchlist, ic::LIST_BULLETS, "Watchlist"), (&mut s.market.show, ic::NEWSPAPER, "Market panels: fear and greed, news, trending, gainers, losers")] {
-                    if icon_button(ui, icon, 17.0, tip, *on).clicked() {
-                        *on = !*on;
-                    }
-                }
-            }
             if icon_button(ui, ic::GEAR_SIX, 17.0, "Settings, export and import", false).clicked() {
                 self.dialog = Some(Dialog::Settings);
             }
@@ -1006,7 +1042,7 @@ impl App {
         }
     }
 
-    fn tool_bar(&mut self, ui: &mut Ui) {
+    pub(crate) fn tool_bar(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let high = if self.phone { 32.0 } else { 29.0 };
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -1052,7 +1088,7 @@ impl App {
         });
     }
 
-    fn charts(&mut self, ui: &mut Ui) {
+    pub(crate) fn charts(&mut self, ui: &mut Ui) {
         let full = ui.max_rect();
         self.charts_rect = full;
         let w = &self.store.work;
@@ -1061,7 +1097,7 @@ impl App {
         // Gaps on inner edges only.
         let inner = if self.pal.glass { 3.0 } else { 1.0 };
         let gap = |k: f32| if k <= 0.001 || k >= 0.999 { 0.0 } else { inner };
-        let rects: Vec<Rect> = w
+        let mut rects: Vec<Rect> = w
             .layout
             .cells(full.height() > full.width() * 1.1)
             .iter()
@@ -1073,6 +1109,12 @@ impl App {
         if !self.pal.glass {
             ui.painter().rect_filled(full, 0.0, self.pal.border);
         }
+        let solo = self.solo.filter(|s| *s < n && n > 1);
+        self.solo = solo;
+        if let Some(s) = solo {
+            rects = vec![Rect::NOTHING; n];
+            rects[s] = full;
+        }
         self.rts.resize_with(self.store.work.charts.len(), ChartRt::default);
         let mut notes = vec![];
         let mut edit = None;
@@ -1080,7 +1122,7 @@ impl App {
         let mut pick = None;
         let group = self.group();
         let time = chrono::Utc::now().timestamp();
-        for i in 0..n {
+        for i in (0..n).filter(|i| solo.is_none_or(|s| s == *i)) {
             let sym = &self.store.work.charts[i].sym.symbol;
             let status = hours::status(sym, self.infos.get(sym), self.quotes.get(sym), time);
             let mut env = Env {
@@ -1115,8 +1157,14 @@ impl App {
                 }
             }
         }
+        for i in (0..n).filter(|i| solo.is_none_or(|s| s == *i)) {
+            self.window_buttons(ui, &rects, i, n > 1);
+        }
+        self.drop_symbol(ui, &rects);
         if let Some(i) = pick {
             self.pick(i);
+            // A measurement that the first Shift + click began was not meant.
+            self.rts.iter_mut().for_each(ChartRt::cancel);
         }
         if self.store.work.active != active {
             // Only one chart has a selection at a time.
@@ -1164,6 +1212,7 @@ impl App {
             Dialog::Confirm { .. } => "Please confirm".into(),
             Dialog::Settings => "Settings".into(),
             Dialog::About => "About HChart".into(),
+            Dialog::More => "Chart options".into(),
         };
         // The settings of an indicator stay off centre, so its effect can be seen while changing it.
         let side = matches!(d, Dialog::Indicator(_));
@@ -1186,6 +1235,7 @@ impl App {
                 Dialog::Confirm { text, act } => self.confirm_ui(ui, text, *act),
                 Dialog::Settings => self.settings_ui(ui),
                 Dialog::About => self.about_ui(ui),
+                Dialog::More => self.more_ui(ui),
             };
         });
         // A dialog may have opened another one; that one wins.
@@ -1267,7 +1317,7 @@ impl App {
         let Some(s) = chosen else { return true };
         let s = if s.name.is_empty() { SymbolRef::new(&s.symbol, &s.symbol) } else { s };
         match pick {
-            Pick::Symbol => self.chart().set_symbol(s),
+            Pick::Symbol => self.open_chart(s),
             Pick::Compare => {
                 let c = self.chart();
                 let col = [[255, 152, 0, 255], [156, 39, 176, 255], [0, 188, 212, 255], [233, 30, 99, 255]][c.compare.len() % 4];
@@ -1619,6 +1669,12 @@ impl App {
             }
         } else {
             ui.checkbox(&mut s.glass, "Glass look");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Home screen widget").strong());
+            ui.label(RichText::new("Shows one of your lists on the home screen. The sliders button on the widget sets its list, how often it updates and its look.").size(12.0).color(pal.muted));
+            if ui.button(format!("{} Add to home screen", ic::SQUARES_FOUR)).clicked() {
+                platform::add_widget(self.feed.tx.clone(), ui.ctx().clone());
+            }
         }
         ui.add_space(8.0);
         ui.label(RichText::new("Chart").strong());
@@ -1818,6 +1874,105 @@ impl App {
         self.icon.get_or_insert_with(load).clone()
     }
 
+    /// What stays of a hidden panel: a strip at its edge that brings it back.
+    fn panel_tab(&self, ui: &mut Ui, icon: &str, name: &str, tip: &str, tall: bool) -> bool {
+        let pal = self.pal;
+        let r = ui.max_rect();
+        let resp = ui.interact(r, Id::new(("panel-tab", name)), Sense::click());
+        let c = if resp.hovered() { pal.text } else { pal.muted };
+        if resp.hovered() {
+            ui.painter().rect_filled(r, if pal.glass { 9.0 } else { 0.0 }, pal.raised);
+        }
+        let f = egui::FontId::proportional;
+        let g = ui.painter().layout_no_wrap(name.into(), f(12.5), c);
+        if tall {
+            let x = r.center().x;
+            ui.painter().text(pos2(x, r.top() + 16.0), Align2::CENTER_CENTER, icon, f(14.0), c);
+            let at = pos2(x + g.size().y / 2.0, r.top() + 32.0);
+            ui.painter().add(egui::epaint::TextShape::new(at, g, c).with_angle(std::f32::consts::FRAC_PI_2));
+        } else {
+            ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, icon, f(14.0), c);
+            ui.painter().galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, c);
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+        resp.on_hover_text(tip).clicked()
+    }
+
+    /// The saved charts as tabs in the title bar, and a plus for a new one.
+    fn chart_tabs(&mut self, ui: &mut Ui, room: Rect) {
+        let pal = self.pal;
+        let star = self.store.open.is_none() || self.changed();
+        let mut tabs: Vec<(Option<usize>, String)> = self.store.saved.iter().enumerate().map(|(i, s)| (Some(i), s.name.clone())).collect();
+        if self.store.open.is_none() {
+            tabs.insert(0, (None, "Unsaved chart".into()));
+        }
+        let open = |t: &(Option<usize>, String)| t.0.is_none() || self.store.open.as_ref() == Some(&t.1);
+        let p = ui.painter().with_clip_rect(room);
+        let tabs: Vec<_> = tabs
+            .iter()
+            .map(|t| {
+                let on = open(t);
+                let mut job = egui::text::LayoutJob::simple_singleline(format!("{}{}", t.1, if on && star { " *" } else { "" }), egui::FontId::proportional(12.5), if on { pal.text } else { pal.muted });
+                job.wrap = egui::text::TextWrapping::truncate_at_width(150.0);
+                (t.0, t.1.clone(), on, p.layout_job(job))
+            })
+            .collect();
+        let wide = |g: &std::sync::Arc<egui::Galley>| g.size().x + 24.0;
+        // With too many to fit, start late enough to show the open one.
+        let space = room.width() - 34.0;
+        let at = tabs.iter().position(|t| t.2).unwrap_or(0);
+        let mut first = 0;
+        while first < at && tabs[first..=at].iter().map(|t| wide(&t.3) + 3.0).sum::<f32>() > space {
+            first += 1;
+        }
+        let mut x = room.left();
+        let mut go = None;
+        for (i, name, on, g) in tabs.into_iter().skip(first) {
+            let r = Rect::from_min_size(pos2(x, room.top() + 5.0), vec2(wide(&g), room.height() - 7.0));
+            if r.right() > room.left() + space {
+                break;
+            }
+            let resp = ui.interact(r, Id::new(("chart-tab", i)), Sense::click());
+            if on || resp.hovered() {
+                p.rect_filled(r, 6.0, pal.raised);
+            }
+            if on {
+                p.hline(r.shrink(8.0).x_range(), r.bottom() - 1.0, Stroke::new(2.0_f32, pal.accent));
+            }
+            p.galley(pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, pal.text);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+            if let Some(k) = i {
+                if resp.clicked() && !on {
+                    go = Some(Next::Open(k));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Rename...").clicked() {
+                        self.ask_name(NameFor::RenameSaved(k), &name);
+                    }
+                    if ui.button("Delete...").clicked() {
+                        self.dialog = Some(Dialog::Confirm { text: format!("Delete the saved chart \"{name}\"? This cannot be undone."), act: Confirm::DeleteSaved(k) });
+                    }
+                });
+            } else if resp.on_hover_text("Click to save it under a name").clicked() {
+                self.ask_name(NameFor::SaveAs, "");
+            }
+            x = r.right() + 3.0;
+        }
+        let r = Rect::from_min_size(pos2(x, room.top() + 5.0), vec2(26.0, room.height() - 7.0));
+        let resp = ui.interact(r, Id::new("chart-tab-new"), Sense::click());
+        if resp.hovered() {
+            p.rect_filled(r, 6.0, pal.raised);
+        }
+        p.text(r.center(), Align2::CENTER_CENTER, ic::PLUS, egui::FontId::proportional(13.0), if resp.hovered() { pal.text } else { pal.muted });
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New chart"));
+        if resp.on_hover_text("New chart, without drawings").clicked() {
+            go = Some(Next::New);
+        }
+        if let Some(n) = go {
+            self.go(n, true);
+        }
+    }
+
     /// The app's own title bar: drag to move, double-click for full size, and the pin.
     fn title_bar(&mut self, ui: &mut Ui) {
         let pal = self.pal;
@@ -1833,9 +1988,13 @@ impl App {
         let icon = self.app_icon(&ctx);
         let pic = Rect::from_center_size(pos2(r.left() + 19.0, r.center().y), vec2(18.0, 18.0));
         egui::Image::new(&icon).paint_at(ui, pic);
-        let name = self.store.open.as_ref().map_or("HChart".to_string(), |n| format!("HChart  ·  {n}"));
         let edge = r.right() - 46.0 * 4.0;
-        ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(edge, r.bottom()))).text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), pal.text);
+        let name = ui.painter().text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, "HChart", egui::FontId::proportional(13.0), pal.text);
+        // Some of the bar stays free for dragging the window.
+        let room = Rect::from_min_max(pos2(name.right() + 16.0, r.top()), pos2(edge - 60.0, r.bottom()));
+        if room.width() > 120.0 {
+            self.chart_tabs(ui, room);
+        }
         let on = self.store.settings.on_top;
         let all = [
             (if on { egui_phosphor::fill::PUSH_PIN } else { ic::PUSH_PIN }, if on { "Always on top: on" } else { "Always on top: off" }),
@@ -1872,53 +2031,6 @@ impl App {
         }
         if !full {
             window_edges(&ctx);
-        }
-    }
-
-    /// One page at a time, with the pages along the bottom.
-    fn phone_ui(&mut self, ctx: &egui::Context) {
-        let pal = self.pal;
-        let bar = |x: i8, y: i8| pal.card(x, y);
-        let line = !pal.glass;
-        egui::TopBottomPanel::bottom("pages").show_separator_line(line).frame(bar(4, 3)).exact_height(50.0).show(ctx, |ui| {
-            let all = [(Some(Page::Chart), ic::CHART_LINE_UP, "Chart"), (Some(Page::Watch), ic::LIST_BULLETS, "Watchlist"), (Some(Page::Market), ic::NEWSPAPER, "Market"), (None, ic::GEAR_SIX, "Settings")];
-            let w = ui.available_width() / all.len() as f32;
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.horizontal(|ui| {
-                for (page, icon, name) in all {
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, 43.0), Sense::click());
-                    let c = if page == Some(self.page) { pal.accent } else { pal.muted };
-                    ui.painter().text(pos2(r.center().x, r.top() + 14.0), Align2::CENTER_CENTER, icon, egui::FontId::proportional(21.0), c);
-                    ui.painter().text(pos2(r.center().x, r.top() + 34.0), Align2::CENTER_CENTER, name, egui::FontId::proportional(11.0), c);
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-                    if resp.clicked() {
-                        match page {
-                            Some(p) => {
-                                self.page = p;
-                                self.dialog = None;
-                            }
-                            None => self.dialog = Some(Dialog::Settings),
-                        }
-                    }
-                }
-            });
-        });
-        match self.page {
-            Page::Chart => {
-                egui::TopBottomPanel::top("top").show_separator_line(line).frame(bar(6, 5)).show(ctx, |ui| self.top_bar(ui));
-                if self.tools_open {
-                    egui::SidePanel::left("tools").show_separator_line(line).frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| {
-                        egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.tool_bar(ui));
-                    });
-                }
-                egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(if pal.glass { 3 } else { 0 })).show(ctx, |ui| self.charts(ui));
-            }
-            Page::Watch => {
-                egui::CentralPanel::default().frame(bar(8, 8)).show(ctx, |ui| self.watchlist(ui));
-            }
-            Page::Market => {
-                egui::CentralPanel::default().frame(bar(10, 8)).show(ctx, |ui| self.market_page(ui));
-            }
         }
     }
 }
@@ -1980,6 +2092,18 @@ impl eframe::App for App {
         }
         let now = ctx.input(|i| i.time);
         self.receive(ctx);
+        if let Some([symbol, name, list]) = platform::take_open() {
+            self.dialog = None;
+            if let Some(i) = self.store.lists.iter().position(|l| l.name == list) {
+                self.store.list = i;
+            }
+            if symbol.is_empty() {
+                self.page = Page::Watch;
+            } else {
+                self.open_chart(SymbolRef::new(&symbol, &name));
+                self.came_from = Page::Watch;
+            }
+        }
         self.poll(now);
         if now - self.theme_checked > 2.0 {
             self.theme_checked = now;
@@ -2029,11 +2153,23 @@ impl eframe::App for App {
                     self.market_row(ui);
                 });
                 self.store.settings.market.height = r.response.rect.height().round();
+            } else {
+                egui::TopBottomPanel::bottom("market-tab").show_separator_line(line).frame(bar(0, 0)).exact_height(if pal.glass { 32.0 } else { 26.0 }).show(ctx, |ui| {
+                    if self.panel_tab(ui, ic::CARET_UP, "Market", "Show fear and greed, news, events, trending coins, gainers and losers", false) {
+                        self.store.settings.market.show = true;
+                    }
+                });
             }
             egui::SidePanel::left("tools").show_separator_line(line).frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| {
                 egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.tool_bar(ui));
             });
-            if self.store.settings.show_watchlist {
+            if !self.store.settings.show_watchlist {
+                egui::SidePanel::right("watch-tab").show_separator_line(line).frame(bar(0, 0)).exact_width(if pal.glass { 32.0 } else { 26.0 }).resizable(false).show(ctx, |ui| {
+                    if self.panel_tab(ui, ic::CARET_LEFT, "Watchlist", "Show the watchlist", true) {
+                        self.store.settings.show_watchlist = true;
+                    }
+                });
+            } else {
                 let least = crate::watch::least_width(&self.store.settings.watch);
                 let width = self.store.settings.watch_width.clamp(least, 620.0);
                 let panel = egui::SidePanel::right("watch").show_separator_line(line).frame(bar(8, 6)).default_width(width).width_range(least..=620.0);
@@ -2041,6 +2177,9 @@ impl eframe::App for App {
                 self.store.settings.watch_width = r.width().round();
             }
             egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(if pal.glass { 3 } else { 0 })).show(ctx, |ui| self.charts(ui));
+        }
+        if self.page == Page::Chart {
+            self.group_bar(ctx);
         }
         self.dialogs(ctx);
         self.share(&before);
@@ -2062,6 +2201,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.keep_open_chart();
         if let Ok(t) = serde_json::to_string(&self.store) {
             let _ = Store::save(&t);
         }

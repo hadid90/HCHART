@@ -4,7 +4,7 @@ A light charting app for Windows and Android, written in Rust. It draws its own 
 
 ![HChart on Windows](assets/screenshot.png)
 
-<img src="assets/android.png" width="620" alt="HChart on Android: chart, watchlist and market pages">
+<img src="assets/android.png" width="760" alt="HChart on Android: lists, chart, market and the home screen widget">
 
 ## Install
 
@@ -19,15 +19,17 @@ Watchlists, layouts, drawings, saved charts and settings are all in `HChart-sett
 
 To move between a PC and a phone, use **Settings > Export**, send yourself the file, and use **Settings > Import** on the other one. Import replaces what is there and keeps a backup, `HChart-settings-before-import.json`. It is a copy, not a live sync.
 
-A newer HChart always opens files and backups from older versions. The first time a new version starts, it keeps the file as it was, for example as `HChart-settings-before-0.3.1.json`. An older HChart (0.3.1 or later) can also open a file from a newer one: it leaves out what it does not know, tells you, and keeps the complete file.
+A newer HChart always opens files and backups from older versions. The first time a new version starts, it keeps the file as it was, for example as `HChart-settings-before-0.4.0.json`. An older HChart (0.3.1 or later) can also open a file from a newer one: it leaves out what it does not know, tells you, and keeps the complete file.
 
 ## What it does
 
 - **Charts**: candles, Heikin Ashi, bars, line and area, from 1 minute to 1 month, with a normal or logarithmic scale. Show 1, 2, 3, 4, 6, 8 or 16 charts at once.
 - **Drawing**: trend line, ray, extended line, horizontal and vertical line, rectangle, triangle, brush, Fibonacci retracement and text. Click a drawing to change its color, thickness, line style or fill, or to lock, copy or delete it. A magnet snaps to open, high, low and close. Undo and redo work.
 - **Text**: click the chart and type. Set the size, color, bold, italic, underline, strikethrough, alignment, background and border. Double-click to change the words.
-- **Measure**: hold Shift and click, move, and click again to see the price change, percent, bars, time and volume between two points. The next click clears it.
-- **Several charts at once**: pick charts with **Select charts** or Ctrl + click. Indicators, timeframe, chart style and scale then change on all of them.
+- **Measure**: hold Shift and click the active chart, move, and click again to see the price change, percent, bars, time and volume between two points. The next click clears it.
+- **Several charts at once**: Shift + click the charts you want. A bar with their settings appears, and indicators, timeframe, chart style and scale then change on all of them.
+- **Chart windows**: drag the cross at the top right of a chart onto another one to swap them, or drag a symbol from the watchlist onto a chart to open it there. The three dots next to it show one chart alone or load drawings from another window or saved chart.
+- **Drawings stay**: each chart window remembers its drawings for every symbol. Open another symbol and come back, and they are there again. Indicators stay when the symbol changes.
 - **Market hours**: each chart says whether its market is open and when it opens next, in your own time. The watchlist shows it as a small dot.
 - **Price alerts**: click a horizontal line and switch on its bell. It rings once when the price crosses, while the app is open.
 - **Indicators**: Trend Cloud, RSI Divergence, SMA, EMA, SMMA, Bollinger Bands, VWAP, Volume, RSI, MACD, Stochastic and ATR. Each has a show/hide eye, a settings gear and a remove button on the chart. The eye in the top bar hides all of them at once.
@@ -35,7 +37,10 @@ A newer HChart always opens files and backups from older versions. The first tim
 - **Watchlists**: as many as you like. Choose the columns (last, change, change %, volume, extended hours), sort by any of them, show logos, symbols or names, and group by your own sections, currency, type, sector or exchange. Drag to reorder.
 - **Market overview**: crypto fear & greed with the VIX, market news, economic events, trending coins, and the top gainers and losers of the day for coins and stocks. Click any of them to open its chart. Each panel can be hidden.
 - **Special charts**: TOTAL3 (crypto market cap without BTC and ETH), BTC dominance, the Fed funds rate, and gold per gram in dollars, euros, pounds, lira, riyals, dirhams, Egyptian pounds and rupees. Search for "gold gram".
-- **Saved charts** keep the layout, indicators and drawings.
+- **Saved charts** keep the layout, indicators and drawings. They are tabs at the top of the window, and changes save themselves (switch off **Autosave** in the chart menu if you do not want that).
+- **Panels**: the arrow on the watchlist and on the market panel folds it away. A strip stays at the edge to bring it back.
+- **On a phone** the app starts with your lists. Tap an asset for its chart. The market page has tabs for news, coins, stocks and the calendar.
+- **Android widget**: one of your lists with prices on the home screen. Choose the list, how often it updates (1 minute to 1 hour, or only by hand), dark or light, and how see-through it is. Add it in **Settings** or from the widgets of your home screen. Tap a row to open its chart.
 - **Themes**: light, dark or system, with a choice of colors or the Windows accent color.
 - **Glass window** (Windows 11): the colors behind the window shine through. Set how much, or switch it off, in Settings. The pin in the title bar keeps the window on top of others.
 
@@ -64,8 +69,8 @@ Both indicators describe past prices. They are not trading advice.
 | Keys | Action |
 | --- | --- |
 | Start typing | Search for a symbol |
-| Shift + click | Measure |
-| Ctrl + click on a chart | Select several charts |
+| Shift + click on the active chart | Measure |
+| Shift + click on other charts | Select several charts |
 | Alt+T, R, H, V, F, B, N, M | Trend line, ray, horizontal line, vertical line, Fibonacci, brush, text, measure |
 | Shift while drawing | Keep the line level |
 | Esc or right click | Put the tool away |
@@ -112,7 +117,10 @@ For each new version, raise the number in `Cargo.toml` and run `cargo test -- --
 
 | File | Contents |
 | --- | --- |
-| `src/app.rs` | Main window, phone pages, saved charts, dialogs |
+| `src/app.rs` | Main window, saved charts, dialogs |
+| `src/phone.rs` | The pages of a phone |
+| `src/multi.rs` | Several chart windows: swapping, selecting, loading drawings |
+| `src/widget.rs` | Prices for the Android widget |
 | `src/watch.rs`, `src/market.rs` | Watchlist, market overview |
 | `src/chart.rs`, `src/view.rs` | One chart: mouse handling, legend, painting |
 | `src/drawings.rs` | Drawing tools |
@@ -125,4 +133,4 @@ For each new version, raise the number in `Cargo.toml` and run `cargo test -- --
 | `tests/backups/` | A full settings file from every version, which the tests must still load |
 | `src/platform.rs` | What differs between Windows and Android |
 | `src/theme.rs` | Themes |
-| `android/` | Android manifest, icons and the small Java part |
+| `android/` | Android manifest, icons and the Java part with the widget |

@@ -96,18 +96,22 @@ pub struct Feed {
 pub type Res<T> = Result<T, String>;
 const YAHOO: &str = "https://query1.finance.yahoo.com";
 
+pub fn agent(patience: Duration) -> ureq::Agent {
+    // Android's own certificate check needs a Java helper, so the built-in list is used there.
+    let roots = if cfg!(target_os = "android") { ureq::tls::RootCerts::WebPki } else { ureq::tls::RootCerts::PlatformVerifier };
+    let tls = ureq::tls::TlsConfig::builder().root_certs(roots).build();
+    let c = ureq::Agent::config_builder().timeout_global(Some(patience)).user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)").tls_config(tls);
+    c.build().new_agent()
+}
+
+pub fn logo_url(id: u32) -> String {
+    format!("https://s2.coinmarketcap.com/static/img/coins/64x64/{id}.png")
+}
+
 impl Feed {
     pub fn new(ctx: egui::Context) -> (Self, Receiver<Msg>) {
         let (tx, rx) = channel();
-        // Android's own certificate check needs a Java helper, so the built-in list is used there.
-        let roots = if cfg!(target_os = "android") { ureq::tls::RootCerts::WebPki } else { ureq::tls::RootCerts::PlatformVerifier };
-        let tls = ureq::tls::TlsConfig::builder().root_certs(roots).build();
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(25)))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-            .tls_config(tls)
-            .build()
-            .new_agent();
+        let agent = agent(Duration::from_secs(25));
         let live = Live::start(agent.clone(), tx.clone(), ctx.clone());
         (Self { agent, tx, ctx, live }, rx)
     }
@@ -167,7 +171,7 @@ impl Feed {
 
     pub fn logo(&self, id: u32) {
         self.spawn(move |a, tx| {
-            let image = bytes(a, &format!("https://s2.coinmarketcap.com/static/img/coins/64x64/{id}.png")).ok().and_then(|b| {
+            let image = bytes(a, &logo_url(id)).ok().and_then(|b| {
                 let i = image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok()?.to_rgba8();
                 let size = [i.width() as usize, i.height() as usize];
                 (size[0] <= 256 && size[1] <= 256).then(|| egui::ColorImage::from_rgba_unmultiplied(size, &i))
@@ -341,7 +345,7 @@ fn per_gram(gold: &[Candle], fx: &[Candle]) -> Vec<Candle> {
         .collect()
 }
 
-fn fetch_quote(a: &ureq::Agent, symbol: &str) -> Res<(Quote, Option<Info>)> {
+pub fn fetch_quote(a: &ureq::Agent, symbol: &str) -> Res<(Quote, Option<Info>)> {
     match symbol {
         FED => Ok((fed_quote(a)?, None)),
         BTC_DOM | TOTAL3 => Ok((totals_quote(a, symbol)?, None)),
@@ -395,7 +399,7 @@ pub fn coinbase_products(a: &ureq::Agent) -> Res<Vec<String>> {
     Ok(online.filter_map(|p| p["id"].as_str().map(String::from)).collect())
 }
 
-fn fetch_coins(a: &ureq::Agent) -> Res<Vec<Coin>> {
+pub fn fetch_coins(a: &ureq::Agent) -> Res<Vec<Coin>> {
     let v = get(a, &format!("{CMC}/cryptocurrency/listing?start=1&limit=300&sortBy=market_cap&sortType=desc&convert=USD&cryptoType=all&tagType=all"))?;
     let list = v["data"]["cryptoCurrencyList"].as_array().ok_or("The coin list is unavailable right now")?;
     Ok(list

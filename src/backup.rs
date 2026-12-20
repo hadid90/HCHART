@@ -283,6 +283,7 @@ mod tests {
         (t.mode, t.accent, t.grid, t.magnet, t.up) = (crate::theme::Mode::Light, crate::theme::Accent::Custom([1, 2, 3]), false, true, [9, 8, 7]);
         (t.watch.group, t.watch.sort, t.market.news, t.look.dash) = (Group::Sector, Some((Col::Extended, true)), false, 2);
         (t.glass, t.see_through, t.on_top, t.text_color, t.note.size) = (false, 35.0, true, [4, 3, 2, 1], 30.0);
+        (t.autosave, t.phone_table) = (false, true);
         s.lists.push(Watchlist { name: "Second".into(), items: vec![SymbolRef::new("AAPL", "Apple"), SymbolRef::new("2222.SR", "Saudi Aramco")], closed: vec!["Stock".into()] });
         s.list = 1;
         for (k, l) in Layout::ALL.iter().enumerate() {

@@ -48,14 +48,14 @@ pub enum Part {
 #[derive(Default)]
 pub struct Market {
     /// Newest first, one value per day.
-    mood: Vec<(i64, u8)>,
-    news: Vec<News>,
-    events: Vec<Event>,
-    trending: Vec<Mover>,
-    stocks: [Vec<Mover>; 2],
+    pub(crate) mood: Vec<(i64, u8)>,
+    pub(crate) news: Vec<News>,
+    pub(crate) events: Vec<Event>,
+    pub(crate) trending: Vec<Mover>,
+    pub(crate) stocks: [Vec<Mover>; 2],
     /// When each part was last asked for, and what went wrong.
     asked: [Option<f64>; 5],
-    failed: [bool; 5],
+    pub(crate) failed: [bool; 5],
 }
 
 impl Market {
@@ -268,7 +268,7 @@ fn stocks(a: &ureq::Agent) -> Res<[Vec<Mover>; 2]> {
 }
 
 /// The biggest moves among well-known coins; tiny ones jump by thousands of percent on no trading.
-fn movers(coins: &[Coin], up: bool) -> Vec<Mover> {
+pub(crate) fn movers(coins: &[Coin], up: bool) -> Vec<Mover> {
     let mut c: Vec<&Coin> = coins.iter().filter(|c| !c.stable && c.volume > 1e6 && (c.change > 0.0) == up).collect();
     c.sort_by(|a, b| b.change.abs().total_cmp(&a.change.abs()));
     c.iter().take(15).map(|c| Mover { symbol: c.symbol.clone(), name: c.name.clone(), price: c.price, change: c.change, coin: Some(c.id) }).collect()
@@ -286,7 +286,7 @@ fn mood_name(v: u8) -> &'static str {
     }
 }
 
-fn mood_color(v: f32) -> Color32 {
+pub(crate) fn mood_color(v: f32) -> Color32 {
     let stops = [[226.0, 68.0, 62.0], [238.0, 150.0, 58.0], [226.0, 200.0, 74.0], [132.0, 196.0, 92.0], [38.0, 166.0, 122.0]];
     let x = (v / 25.0).clamp(0.0, 3.999);
     let (a, b, k) = (stops[x as usize], stops[x as usize + 1], x.fract());
@@ -294,7 +294,7 @@ fn mood_color(v: f32) -> Color32 {
     Color32::from_rgb(c(0), c(1), c(2))
 }
 
-fn gauge(p: &egui::Painter, r: Rect, value: u8, pal: &Palette) {
+pub(crate) fn gauge(p: &egui::Painter, r: Rect, value: u8, pal: &Palette) {
     let radius = (r.width() / 2.0 - 8.0).min(r.height() - 30.0);
     let c = pos2(r.center().x, r.top() + radius + 8.0);
     let at = |v: f32, k: f32| -> Pos2 {
@@ -310,7 +310,7 @@ fn gauge(p: &egui::Painter, r: Rect, value: u8, pal: &Palette) {
     p.text(pos2(c.x, c.y + 13.0), Align2::CENTER_CENTER, format!("{value}  {}", mood_name(value)), FontId::proportional(14.0), mood_color(value as f32));
 }
 
-fn ago(t: i64) -> String {
+pub(crate) fn ago(t: i64) -> String {
     let m = (data::now() - t).max(0) / 60;
     match m {
         0..=59 => format!("{m}m"),
@@ -319,7 +319,7 @@ fn ago(t: i64) -> String {
     }
 }
 
-fn clip(ui: &Ui, text: &str, size: f32, width: f32, rows: usize, color: Color32) -> std::sync::Arc<egui::Galley> {
+pub(crate) fn clip(ui: &Ui, text: &str, size: f32, width: f32, rows: usize, color: Color32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.into(), FontId::proportional(size), color, width);
     job.wrap.max_rows = rows;
     job.wrap.break_anywhere = false;
@@ -365,22 +365,20 @@ impl App {
                 for (c, w) in cards {
                     ui.allocate_ui_with_layout(vec2(unit * w, full.height()), egui::Layout::top_down(Align::Min), |ui| {
                         ui.set_min_size(vec2(unit * w, full.height()));
-                        self.card(ui, c, false);
+                        self.card(ui, c);
                     });
                 }
             });
         });
     }
 
-    /// The panels below each other, for a phone.
-    pub fn market_page(&mut self, ui: &mut Ui) {
-        self.market_menu(ui);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (c, _) in self.cards() {
-                self.card(ui, c, true);
-                ui.add_space(10.0);
-            }
-        });
+    /// Trending coins with their logos.
+    pub(crate) fn trending_list(&self) -> Vec<Mover> {
+        let mut l = self.market.trending.clone();
+        for m in &mut l {
+            m.coin = self.coins.iter().find(|c| c.symbol == m.symbol && (c.price / m.price - 1.0).abs() < 0.1).map(|c| c.id);
+        }
+        l
     }
 
     /// Which panels are shown.
@@ -393,7 +391,7 @@ impl App {
         });
     }
 
-    fn card(&mut self, ui: &mut Ui, c: Card, page: bool) {
+    fn card(&mut self, ui: &mut Ui, c: Card) {
         let pal = self.pal;
         let title = match c {
             Card::Mood => "Crypto fear & greed",
@@ -441,14 +439,11 @@ impl App {
                 return;
             }
             match c {
-                Card::Mood => app.mood_card(ui, page),
+                Card::Mood => app.mood_card(ui),
                 Card::News => app.news_card(ui),
                 Card::Events => app.events_card(ui),
                 Card::Trending => {
-                    let mut l = app.market.trending.clone();
-                    for m in &mut l {
-                        m.coin = app.coins.iter().find(|c| c.symbol == m.symbol && (c.price / m.price - 1.0).abs() < 0.1).map(|c| c.id);
-                    }
+                    let l = app.trending_list();
                     app.movers_card(ui, l, true);
                 }
                 Card::Gainers | Card::Losers => {
@@ -458,18 +453,14 @@ impl App {
                 }
             }
         };
-        if page {
-            body(ui, self);
-        } else {
-            egui::ScrollArea::vertical().id_salt(("card", part, title)).auto_shrink([false, false]).show(ui, |ui| body(ui, self));
-        }
+        egui::ScrollArea::vertical().id_salt(("card", part, title)).auto_shrink([false, false]).show(ui, |ui| body(ui, self));
     }
 
-    fn mood_card(&mut self, ui: &mut Ui, page: bool) {
+    fn mood_card(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let m = self.market.mood.clone();
         let w = ui.available_width();
-        let h = if page { 150.0 } else { (ui.available_height() - 42.0).clamp(76.0, 170.0) };
+        let h = (ui.available_height() - 42.0).clamp(76.0, 170.0);
         let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         gauge(ui.painter(), r, m[0].1, &pal);
         ui.horizontal_wrapped(|ui| {
@@ -564,14 +555,12 @@ impl App {
     pub fn market_bar(&mut self, ui: &mut Ui) {
         let mut hide = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Market").strong());
+            hide = icon_button(ui, ic::CARET_DOWN, 14.0, "Hide the market panels", false).clicked();
+            hide |= ui.add(egui::Label::new(RichText::new("Market").strong()).sense(Sense::click())).clicked();
             let menu = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             egui::containers::menu::MenuButton::new(format!("Panels {}", ic::CARET_DOWN)).config(menu).ui(ui, |ui| {
                 ui.set_max_width(150.0);
                 self.market_menu(ui);
-            });
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                hide = icon_button(ui, ic::X, 14.0, "Hide the market panels", false).clicked();
             });
         });
         if hide {

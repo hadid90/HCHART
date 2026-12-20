@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget">HChart list</string>
+    <string name="widget_about">Prices of one of your lists</string>
+    <dimen name="round">24dp</dimen>
+</resources>

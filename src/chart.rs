@@ -272,8 +272,13 @@ pub struct Out {
     pub edit_indicator: Option<u64>,
     pub search: bool,
     pub retry: bool,
-    /// Ctrl + click: add this chart to the selection or take it out.
+    /// Shift or Ctrl + click: add this chart to the selection or take it out.
     pub pick: bool,
+}
+
+/// Width of the price scale in a chart of this width.
+pub fn axis_width(full: f32) -> f32 {
+    if full < 430.0 { AXIS_W - 12.0 } else { AXIS_W }
 }
 
 pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut ChartRt, env: &mut Env) -> Out {
@@ -319,7 +324,7 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
     painter.rect_filled(full, round, pal.bg);
     // Many charts at once, or a phone: less text.
     let small = full.width() < 430.0;
-    let axis = if small { AXIS_W - 12.0 } else { AXIS_W };
+    let axis = axis_width(full.width());
     let inner = Rect::from_min_max(full.min, pos2(full.right() - axis, full.bottom() - AXIS_H));
     let shown = |overlay: bool| -> Vec<usize> {
         let ok = |i: &usize| st.indicators[*i].visible && st.indicators[*i].kind.def().overlay == overlay;
@@ -354,7 +359,8 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
         down: i.pointer.primary_down(),
         secondary: i.pointer.secondary_pressed(),
         shift: i.modifiers.shift,
-        pick: i.modifiers.command,
+        // On the active chart, Shift + click measures.
+        pick: i.modifiers.command || (i.modifiers.shift && !env.active && env.tool.is_none()),
         twice: i.pointer.button_double_clicked(egui::PointerButton::Primary),
         main,
     });
@@ -368,6 +374,7 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
         hovering |= pr.hovered();
         pan.x += pr.drag_delta().x;
         out.clicked |= pr.is_pointer_button_down_on();
+        out.pick |= env.many && input.pick && input.pressed && pr.is_pointer_button_down_on();
         let edge = Rect::from_min_max(pos2(r.left(), r.top() - 3.0), pos2(full.right(), r.top() + 3.0));
         let er = ui.interact(edge, id.with(("edge", st.indicators[*i].id)), Sense::drag()).on_hover_and_drag_cursor(CursorIcon::ResizeVertical);
         if er.dragged() {
@@ -657,7 +664,7 @@ pub fn show(ui: &mut Ui, full: Rect, id: Id, st: &mut ChartState, rt: &mut Chart
         }
     }
 
-    let facts = Facts { small, tight: full.width() < 620.0, bars, at, computed: &computed, compare: &compare_vals, up, dn, status: env.status.as_ref(), active: env.active };
+    let facts = Facts { small, tight: full.width() < 620.0, bars, at, computed: &computed, compare: &compare_vals, up, dn, status: env.status.as_ref(), active: env.active, many: env.many };
     legend(ui, id, main, &pane_rects, st, &pal, &facts, &mut out);
     type_text(ui, id, &v, st, rt, env);
     drawing_bar(ui, id, main, st, rt, env);
@@ -1095,6 +1102,7 @@ struct Facts<'a> {
     dn: Color32,
     status: Option<&'a Status>,
     active: bool,
+    many: bool,
 }
 
 impl Facts<'_> {
@@ -1163,7 +1171,8 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
     // No room for long texts or for the values of indicators.
     let narrow = main.width() < 330.0;
     let values = |ind: &Indicator| if narrow { vec![] } else { f.values(&sym, ind, pal) };
-    let r = Rect::from_min_max(main.min + vec2(10.0, 6.0), pos2(main.right() - 6.0, main.bottom()));
+    // The buttons of the window are at the right.
+    let r = Rect::from_min_max(main.min + vec2(10.0, 6.0), pos2(main.right() - if f.many { 56.0 } else { 32.0 }, main.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(r).id_salt(id.with("legend")), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(main));
         ui.spacing_mut().item_spacing.y = 1.0;
@@ -1200,7 +1209,7 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
                 ui.spacing_mut().item_spacing.x = 3.0;
                 // Small charts only have room for the change; the price is on the scale.
                 let all = [("O", b.o), ("H", b.h), ("L", b.l), ("C", b.c)];
-                for (k, x) in all.iter().filter(|_| !f.small && !(f.tight && f.active)) {
+                for (k, x) in all.iter().filter(|_| !f.small && main.width() > 480.0 && !(f.tight && f.active)) {
                     ui.label(RichText::new(*k).size(12.0).color(pal.muted));
                     ui.label(RichText::new(fmt_price(&sym, *x)).size(12.0).color(c));
                     ui.add_space(3.0);

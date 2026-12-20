@@ -13,7 +13,7 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 IFS=. read -r A B C <<< "$VERSION"
 OUT=target/android
 rm -rf "$OUT"
-mkdir -p "$OUT/classes" "$OUT/apk"
+mkdir -p "$OUT/classes" "$OUT/apk" "$OUT/gen"
 
 for abi in "${ABIS[@]}"; do
   case $abi in
@@ -33,11 +33,11 @@ for abi in "${ABIS[@]}"; do
   cp "target/$rust/release/libhchart.so" "$OUT/apk/lib/$abi/"
 done
 
-javac --release 8 -Xlint:-options -cp "$JAR" -d "$OUT/classes" $(find android/java -name '*.java')
-"$TOOLS/d8" --release --min-api $MIN --lib "$JAR" --output "$OUT/apk" $(find "$OUT/classes" -name '*.class')
 "$TOOLS/aapt2" compile --dir android/res -o "$OUT/res.zip"
 "$TOOLS/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml --min-sdk-version $MIN --target-sdk-version $TARGET \
-  --version-code $((A * 10000 + B * 100 + C)) --version-name "$VERSION" -o "$OUT/base.apk" "$OUT/res.zip"
+  --version-code $((A * 10000 + B * 100 + C)) --version-name "$VERSION" --java "$OUT/gen" -o "$OUT/base.apk" "$OUT/res.zip"
+javac --release 8 -Xlint:-options -cp "$JAR" -d "$OUT/classes" $(find android/java "$OUT/gen" -name '*.java')
+"$TOOLS/d8" --release --min-api $MIN --lib "$JAR" --output "$OUT/apk" $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/apk" && zip -q ../base.apk classes.dex && zip -q -0 -r ../base.apk lib)
 "$TOOLS/zipalign" -P 16 -f 4 "$OUT/base.apk" "$OUT/HChart-unsigned.apk"
 ls -l "$OUT/HChart-unsigned.apk"

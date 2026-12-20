@@ -69,7 +69,7 @@ pub fn system_dark(ctx: &egui::Context) -> bool {
     if let Some(v) = reg_u32(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") {
         return v == 0;
     }
-    ctx.system_theme() != Some(Theme::Light)
+    crate::platform::night().unwrap_or_else(|| ctx.system_theme() != Some(Theme::Light))
 }
 
 fn luma(c: [f32; 3]) -> f32 {

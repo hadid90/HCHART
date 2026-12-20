@@ -58,6 +58,19 @@ mod imp {
 
     /// The Back button with nothing left to close.
     pub fn leave() {}
+
+    /// Whether the phone is in dark mode; elsewhere the window knows it.
+    pub fn night() -> Option<bool> {
+        None
+    }
+
+    pub fn take_open() -> Option<[String; 3]> {
+        None
+    }
+
+    pub fn lists_changed() {}
+
+    pub fn add_widget(_: Sender<Msg>, _: eframe::egui::Context) {}
 }
 
 #[cfg(target_os = "android")]
@@ -70,6 +83,8 @@ mod imp {
     use winit::platform::android::activity::AndroidApp;
 
     static APP: OnceLock<AndroidApp> = OnceLock::new();
+    /// What was tapped in the widget: symbol, name and list.
+    static OPEN: Mutex<Option<[String; 3]>> = Mutex::new(None);
     static REPLY: Mutex<Option<(Sender<Msg>, egui::Context)>> = Mutex::new(None);
 
     pub fn init(app: AndroidApp) {
@@ -92,6 +107,25 @@ mod imp {
 
     pub fn leave() {
         let _ = java(|env, a| env.call_method(a, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)]).map(|_| ()));
+    }
+
+    pub fn night() -> Option<bool> {
+        use winit::platform::android::activity::ndk::configuration::UiModeNight;
+        APP.get().map(|a| a.config().ui_mode_night() == UiModeNight::Yes)
+    }
+
+    pub fn take_open() -> Option<[String; 3]> {
+        OPEN.lock().unwrap().take()
+    }
+
+    /// Let the widgets show the lists as they are now.
+    pub fn lists_changed() {
+        let _ = java(|env, a| env.call_method(a, "listsChanged", "()V", &[]).map(|_| ()));
+    }
+
+    pub fn add_widget(tx: Sender<Msg>, ctx: egui::Context) {
+        *REPLY.lock().unwrap() = Some((tx, ctx));
+        let _ = java(|env, a| env.call_method(a, "addWidget", "()V", &[]).map(|_| ()));
     }
 
     /// Call a method of MainActivity.java.
@@ -144,6 +178,37 @@ mod imp {
 
     pub fn bars(dark: bool) {
         let _ = java(|env, a| env.call_method(a, "setBars", "(Z)V", &[JValue::Bool(dark as u8)]).map(|_| ()));
+    }
+
+    fn text(env: &mut JNIEnv, s: &JString) -> String {
+        env.get_string(s).map(String::from).unwrap_or_default()
+    }
+
+    /// A row or the title of a widget was tapped.
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hadid90_hchart_MainActivity_open(mut env: JNIEnv, _: JClass, symbol: JString, name: JString, list: JString) {
+        *OPEN.lock().unwrap() = Some([symbol, name, list].map(|s| text(&mut env, &s)));
+        if let Some((_, ctx)) = REPLY.lock().unwrap().as_ref() {
+            ctx.request_repaint();
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hadid90_hchart_ListWidget_describe<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, symbols: JString<'a>) -> JString<'a> {
+        let s = text(&mut env, &symbols);
+        env.new_string(crate::widget::describe(&s)).unwrap_or_default()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hadid90_hchart_ListWidget_quotes<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, symbols: JString<'a>) -> JString<'a> {
+        let s = text(&mut env, &symbols);
+        env.new_string(crate::widget::quotes(&s)).unwrap_or_default()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hadid90_hchart_ListWidget_logos<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, symbols: JString<'a>, dir: JString<'a>) -> jni::sys::jboolean {
+        let (s, dir) = (text(&mut env, &symbols), text(&mut env, &dir));
+        crate::widget::logos(&s, &dir) as jni::sys::jboolean
     }
 
     /// Called by MainActivity.java with the picked file's text, or with a message for the user.

@@ -7,7 +7,7 @@ shot() { adb exec-out screencap -p > "shots/$1.png"; }
 tap_text() {
   adb shell uiautomator dump /sdcard/ui.xml > /dev/null
   adb shell cat /sdcard/ui.xml > shots/ui.xml
-  at=$(grep -oiE "text=\"$1\"[^>]*bounds=\"[^\"]*\"" shots/ui.xml | head -1 | grep -oE '[0-9]+,[0-9]+' | tr ',\n' '  ')
+  at=$(grep -oiE "(text|content-desc)=\"$1\"[^>]*bounds=\"[^\"]*\"" shots/ui.xml | tail -1 | grep -oE '[0-9]+,[0-9]+' | tr ',\n' '  ')
   echo "$1: $at"
   [ -n "$at" ] && set -- $at && tap $((($1 + $3) / 2)) $((($2 + $4) / 2)) 3
 }
@@ -33,56 +33,90 @@ PID=$(adb shell pidof $APP)
 adb shell debuggerd -b "$PID" > shots/threads.txt
 adb shell top -b -n 1 -m 12 > shots/top.txt
 sleep 10
+shot 1-lists
+tap 400 789 8       # the third asset: Ethereum
 shot 1-chart
-tap 60 190          # drawing tools
-tap 60 400          # trend line
+tap 853 187         # drawing tools
+tap 58 508          # trend line
 adb shell input swipe 400 1300 800 900 600
 sleep 1
-shot 2-drawing
-tap 60 643          # horizontal line
+tap 58 784          # horizontal line
 tap 700 1800 1
-adb shell input swipe 650 1050 650 1250 600   # move the trend line
-sleep 1
-shot 2-moved
-tap 60 1229         # text
+shot 2-drawing
+tap 58 1335         # text
 tap 500 700 2
 adb shell input text "Hello"
 sleep 1
 shot 2-text
-tap 800 1500 1
+tap 800 1000 2
 shot 2-text-done
-tap 60 1318 1       # measure
+tap 58 1427 1       # measure
 adb shell input swipe 400 1300 800 900 600
 sleep 1
 shot 2-measure
 tap 500 1700 1
-tap 400 2240 6      # watchlist
-shot 3-watchlist
-tap 945 181 3       # add a symbol
-adb shell input text "apple"
-sleep 4
-shot 4-search
-tap 300 752 2       # add the first result
+tap 1021 187 2      # everything else
+shot 3-more
 adb shell input keyevent KEYCODE_BACK
 sleep 1
-adb shell input keyevent KEYCODE_BACK
-sleep 1
-shot 5-after-back
-tap 670 2206 8      # market
-shot 6-market
+tap 674 2196 9      # market
+shot 4-market
 adb shell input swipe 500 1900 500 500 300
 sleep 2
-tap 940 2206 2      # settings
-tap 161 1597 4      # export
-shot 7-export
-tap_text SAVE
-shot 8-exported
-tap 401 1597 4      # import
-tap_text HChart-settings.json
-shot 9-import
+shot 4-market-more
+tap 370 290 3       # news
+shot 4-news
 adb shell input keyevent KEYCODE_BACK
 sleep 1
-adb shell input keyevent KEYCODE_BACK   # from the market page to the chart
+# A second list, as if made in the app.
+adb shell am force-stop $APP
+F=/data/data/$APP/files/HChart-settings.json
+adb shell cat $F > settings.json
+python3 - <<'PY'
+import json
+d = json.load(open("settings.json"))
+names = [("AAPL", "Apple"), ("NVDA", "NVIDIA"), ("###Saudi", "Saudi"), ("2222.SR", "Saudi Aramco"), ("GC=F", "Gold"), ("SOL-USD", "Solana")]
+d["lists"].append({"name": "Stocks", "items": [{"symbol": s, "name": n} for s, n in names], "closed": []})
+json.dump(d, open("settings.json", "w"))
+PY
+adb push settings.json /data/local/tmp/s.json
+adb shell "cat /data/local/tmp/s.json > $F"
+adb shell am start -W -n $APP/.MainActivity
+sleep 8
+tap 945 2196 2      # settings
+shot 5-settings
+adb shell input swipe 500 1500 500 700 300
+sleep 2
+shot 5-settings-more
+tap 247 1255 4      # add the widget
+shot 6-pin
+tap_text "Add (automatically|to home screen)"
+adb shell input keyevent KEYCODE_HOME
+sleep 12
+shot 6-widget
+tap_text "Widget settings"
+shot 6-setup
+tap_text Stocks
+tap_text "1 minute"
+adb shell input swipe 500 1700 500 700 300
+sleep 1
+shot 6-setup-more
+tap_text Done
+sleep 8
+shot 6-widget-stocks
+adb shell cmd uimode night yes
+sleep 2
+tap_text "Update now"
+sleep 6
+shot 6-widget-dark
+adb shell am kill $APP
+adb shell dumpsys alarm | grep -A3 "hchart" > shots/alarms.txt
+sleep 100
+shot 6-widget-later
+tap_text NVDA
+sleep 6
+shot 6-from-widget
+adb shell input keyevent KEYCODE_BACK
 sleep 1
 adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
@@ -90,6 +124,7 @@ sleep 4
 shot sideways
 adb shell settings put system user_rotation 0
 sleep 3
+shot 8-upright
 adb shell input keyevent KEYCODE_HOME
 sleep 2
 adb shell am start -n $APP/.MainActivity

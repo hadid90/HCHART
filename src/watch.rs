@@ -13,10 +13,10 @@ enum Row {
     Item(usize),
 }
 
-/// A round badge with a letter, for symbols without a logo.
-pub fn badge(p: &egui::Painter, r: Rect, symbol: &str) {
+/// Colour and letter of the badge of a symbol without a logo.
+pub fn badge_of(symbol: &str) -> ([u8; 3], String) {
     const COLORS: [[u8; 3]; 8] = [[41, 98, 255], [0, 137, 123], [124, 77, 255], [216, 67, 21], [194, 24, 91], [2, 119, 189], [85, 139, 47], [109, 76, 65]];
-    let (c, t) = match symbol {
+    match symbol {
         s if s.starts_with(GRAM) => ([201, 150, 20], "g".to_string()),
         "GC=F" => ([201, 150, 20], "Au".into()),
         "SI=F" => ([120, 130, 145], "Ag".into()),
@@ -27,7 +27,11 @@ pub fn badge(p: &egui::Painter, r: Rect, symbol: &str) {
             let n = t.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
             (COLORS[n % 8], t.chars().take(1).collect())
         }
-    };
+    }
+}
+
+pub fn badge(p: &egui::Painter, r: Rect, symbol: &str) {
+    let (c, t) = badge_of(symbol);
     p.circle_filled(r.center(), r.width() / 2.0, Color32::from_rgb(c[0], c[1], c[2]));
     let size = r.width() * if t.len() > 1 { 0.5 } else { 0.6 };
     p.text(r.center(), Align2::CENTER_CENTER, t, FontId::proportional(size), Color32::WHITE);
@@ -39,11 +43,11 @@ pub fn logo(ui: &Ui, r: Rect, t: &egui::TextureHandle) {
     egui::Image::new(t).corner_radius((r.width() / 2.0) as u8).paint_at(ui, r);
 }
 
-fn change(q: &Quote) -> f64 {
+pub(crate) fn change(q: &Quote) -> f64 {
     q.price - q.prev
 }
 
-fn percent(q: &Quote) -> f64 {
+pub(crate) fn percent(q: &Quote) -> f64 {
     if q.prev != 0.0 {
         change(q) / q.prev * 100.0
     } else {
@@ -52,7 +56,7 @@ fn percent(q: &Quote) -> f64 {
 }
 
 /// Rates and shares of a whole: points say more than percent of percent.
-fn in_points(symbol: &str) -> bool {
+pub(crate) fn in_points(symbol: &str) -> bool {
     symbol == FED || symbol == BTC_DOM
 }
 
@@ -95,13 +99,8 @@ impl App {
     }
 
     /// CoinMarketCap's number of the coin behind a symbol.
-    fn coin_id(&self, symbol: &str) -> Option<u32> {
-        if symbol == BTC_DOM {
-            return Some(1);
-        }
-        let base = symbol.strip_suffix("-USD").filter(|_| !symbol.starts_with(GRAM))?;
-        let exact = self.coins.iter().find(|c| c.symbol.eq_ignore_ascii_case(base));
-        exact.or_else(|| self.coins.iter().find(|c| base.strip_prefix(c.symbol.as_str()).is_some_and(|n| n == c.id.to_string()))).map(|c| c.id)
+    pub(crate) fn coin_id(&self, symbol: &str) -> Option<u32> {
+        crate::widget::coin_of(&self.coins, symbol)
     }
 
     fn group_of(&self, symbol: &str) -> String {
@@ -193,13 +192,19 @@ impl App {
         rows
     }
 
-    fn watch_menu(&mut self, ui: &mut Ui) {
+    pub(crate) fn watch_menu(&mut self, ui: &mut Ui) {
         let head = |ui: &mut Ui, t: &str| {
             ui.separator();
             ui.label(RichText::new(t).size(10.5).color(self.pal.muted));
         };
         ui.set_min_width(190.0);
-        ui.checkbox(&mut self.store.settings.watch.table, "Table view");
+        if self.phone {
+            ui.separator();
+            ui.checkbox(&mut self.store.settings.phone_table, "Table with columns");
+        } else {
+            ui.checkbox(&mut self.store.settings.watch.table, "Table view");
+        }
+        let table = if self.phone { self.store.settings.phone_table } else { self.store.settings.watch.table };
         let v = &mut self.store.settings.watch;
         head(ui, "GROUP BY");
         ui.with_layout(egui::Layout::top_down_justified(Align::LEFT), |ui| {
@@ -211,7 +216,7 @@ impl App {
         });
         head(ui, "CUSTOMIZE COLUMNS");
         for (on, n) in [(&mut v.last, "Last"), (&mut v.change, "Change"), (&mut v.percent, "Change %"), (&mut v.volume, "Volume"), (&mut v.extended, "Extended hours")] {
-            ui.add_enabled(v.table, egui::Checkbox::new(on, n));
+            ui.add_enabled(table, egui::Checkbox::new(on, n));
         }
         head(ui, "SYMBOL DISPLAY");
         ui.checkbox(&mut v.logo, "Logo");
@@ -226,8 +231,10 @@ impl App {
     }
 
     pub fn watchlist(&mut self, ui: &mut Ui) {
-        let pal = self.pal;
         ui.horizontal(|ui| {
+            if icon_button(ui, ic::CARET_RIGHT, 14.0, "Hide the watchlist", false).clicked() {
+                self.store.settings.show_watchlist = false;
+            }
             let name = self.store.lists[self.store.list].name.clone();
             ui.menu_button(RichText::new(format!("{name} {}", ic::CARET_DOWN)).strong().size(14.5), |ui| {
                 ui.set_min_width(170.0);
@@ -260,7 +267,14 @@ impl App {
             });
         });
         ui.add_space(2.0);
-        if self.store.settings.watch.table {
+        self.watch_rows(ui);
+    }
+
+    /// The list that is open.
+    pub(crate) fn watch_rows(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let rich = self.phone && !self.store.settings.phone_table;
+        if !rich && self.store.settings.watch.table {
             self.watch_header(ui);
         }
         let rows = self.rows();
@@ -270,6 +284,7 @@ impl App {
             for r in &rows {
                 match r {
                     Row::Head(title, key, n, at) => self.watch_head(ui, title, key, *n, *at, &mut act),
+                    Row::Item(i) if rich => self.phone_item(ui, *i, &mut act),
                     Row::Item(i) => self.watch_item(ui, *i, &mut act),
                 }
             }
@@ -494,9 +509,17 @@ impl App {
                 *act = Some(WatchAct::Remove(i));
             }
         }
+        self.item_menu(&resp, i, act);
+        if resp.clicked() && act.is_none() {
+            *act = Some(WatchAct::Open(i));
+        }
+    }
+
+    /// Right-click on a row, or a long press.
+    pub(crate) fn item_menu(&self, resp: &egui::Response, i: usize, act: &mut Option<WatchAct>) {
         let n = self.store.lists[self.store.list].items.len();
         let own = self.own_order();
-        let sections = v.group == Group::Sections;
+        let sections = self.store.settings.watch.group == Group::Sections;
         resp.context_menu(|ui| {
             if ui.add_enabled(own && i > 0, egui::Button::new("Move up")).clicked() {
                 *act = Some(WatchAct::Move(i, i - 1));
@@ -511,13 +534,10 @@ impl App {
                 *act = Some(WatchAct::Remove(i));
             }
         });
-        if resp.clicked() && act.is_none() {
-            *act = Some(WatchAct::Open(i));
-        }
     }
 }
 
-enum WatchAct {
+pub(crate) enum WatchAct {
     Open(usize),
     /// Put a row in front of another one.
     Move(usize, usize),

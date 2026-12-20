@@ -11,6 +11,8 @@ pub mod indicators;
 pub mod live;
 pub mod market;
 pub mod model;
+pub mod multi;
+pub mod phone;
 pub mod platform;
 pub mod store;
 pub mod theme;
@@ -18,6 +20,7 @@ pub mod theme;
 pub mod uitest;
 pub mod view;
 pub mod watch;
+pub mod widget;
 pub mod widgets;
 
 use eframe::egui;
@@ -34,6 +37,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         Ok(Box::new(app::App::new(cc, store, warning)))
     }));
     eprintln!("HChart ends: {r:?}");
+    // The window system can only start once per process, and the widget may keep this one alive.
+    std::process::exit(0);
 }
 
 pub fn run() -> eframe::Result {

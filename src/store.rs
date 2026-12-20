@@ -204,6 +204,10 @@ pub struct Settings {
     pub text_color: [u8; 4],
     pub size: [f32; 2],
     pub maximized: bool,
+    /// Changes to a saved chart are kept without pressing Save.
+    pub autosave: bool,
+    /// The watchlist of a phone as a table; it has its own rows otherwise.
+    pub phone_table: bool,
 }
 
 impl Default for Settings {
@@ -228,6 +232,8 @@ impl Default for Settings {
             text_color: [255, 152, 0, 255],
             size: [1400.0, 860.0],
             maximized: true,
+            autosave: true,
+            phone_table: false,
         }
     }
 }

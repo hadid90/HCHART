@@ -1,12 +1,15 @@
 package io.github.hadid90.hchart;
 
 import android.app.NativeActivity;
+import android.appwidget.AppWidgetManager;
+import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.provider.MediaStore;
 import android.view.View;
 import java.io.ByteArrayOutputStream;
@@ -28,6 +31,51 @@ public class MainActivity extends NativeActivity {
 
     /** Hands a picked file's text (file = true) or a message for the user to the app. */
     private static native void reply(boolean file, String text);
+
+    /** Something was tapped in a widget: a row, or with an empty symbol just the list. */
+    private static native void open(String symbol, String name, String list);
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        if (b == null) {
+            fromWidget(getIntent());
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        fromWidget(i);
+    }
+
+    private static String extra(Intent i, String key) {
+        String s = i.getStringExtra(key);
+        return s == null ? "" : s;
+    }
+
+    private void fromWidget(Intent i) {
+        boolean old = i != null && (i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        if (i != null && i.hasExtra("list") && !old) {
+            open(extra(i, "symbol"), extra(i, "name"), extra(i, "list"));
+        }
+    }
+
+    void listsChanged() {
+        int[] ids = ListWidget.all(this);
+        if (ids.length > 0) {
+            ListWidget.update(this, ids, null);
+        }
+    }
+
+    void addWidget() {
+        runOnUiThread(() -> {
+            AppWidgetManager m = getSystemService(AppWidgetManager.class);
+            if (!m.isRequestPinAppWidgetSupported() || !m.requestPinAppWidget(new ComponentName(this, ListWidget.class), null, null)) {
+                reply(false, "Hold a free spot on your home screen, choose Widgets and look for HChart");
+            }
+        });
+    }
 
     void exportFile(String text, String name) {
         exportText = text;
