@@ -135,6 +135,53 @@ impl Palette {
         self
     }
 
+    /// Menus and labels in the colours of `backdrop`, where the app paints its own.
+    pub fn tinted(mut self) -> Self {
+        self.solid = self.frost(0.2, 0.1, true).gamma_multiply(0.97);
+        self
+    }
+
+    /// The colour of the painted backdrop at a place from 0 to 1 across and down: the accent
+    /// colour on one side runs into its neighbour on the other. `lift` is for a pane on top of it.
+    fn frost(&self, x: f32, y: f32, lift: bool) -> Color32 {
+        let accent = egui::ecolor::Hsva::from(self.accent);
+        let next: Color32 = egui::ecolor::Hsva { h: (accent.h + 0.14).fract(), s: accent.s * 0.8, ..accent }.into();
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()].map(f32::from);
+        let mix = |a: [f32; 3], b: [f32; 3], k: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * k);
+        let (ground, k) = if self.dark { ([17.0, 19.0, 34.0], 0.33) } else { ([246.0, 248.0, 254.0], 0.26) };
+        let t = (x * 0.55 + y * 0.6 - 0.05).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        // Brightest in two opposite corners, like light behind a pane.
+        let spot = |cx: f32, cy: f32| (1.0 - (x - cx).hypot(y - cy) / 0.95).max(0.0);
+        let light = 0.5 + 0.5 * (spot(0.1, 0.0) + spot(1.0, 0.85)).min(1.0);
+        let c = mix(ground, mix(rgb(self.accent), rgb(next), t), k * light);
+        let c = if !lift { c } else { mix(c, [255.0; 3], if self.dark { 0.07 } else { 0.45 }) };
+        Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8)
+    }
+
+    /// Paints the part `r` of a backdrop that covers `full`, with round upper corners.
+    pub fn backdrop(&self, p: &egui::Painter, full: egui::Rect, r: egui::Rect, round: f32, lift: bool) {
+        let mut m = egui::Mesh::default();
+        let ups = (0..9).map(|i| i as f32 / 9.0 * round).filter(|_| round > 0.0);
+        let ys: Vec<f32> = ups.chain((0..=20).map(|i| round + (r.height() - round) * i as f32 / 20.0)).collect();
+        const N: u32 = 10;
+        for (row, y) in ys.into_iter().enumerate() {
+            let gone = (round - y).max(0.0);
+            let cut = round - (round * round - gone * gone).max(0.0).sqrt();
+            for i in 0..=N {
+                let at = egui::pos2(egui::lerp(r.left() + cut..=r.right() - cut, i as f32 / N as f32), r.top() + y);
+                let c = self.frost((at.x - full.left()) / full.width(), (at.y - full.top()) / full.height(), lift);
+                m.colored_vertex(at, c);
+                if row > 0 && i > 0 {
+                    let k = m.vertices.len() as u32 - 1;
+                    m.add_triangle(k, k - 1, k - N - 1);
+                    m.add_triangle(k - 1, k - N - 2, k - N - 1);
+                }
+            }
+        }
+        p.add(egui::Shape::mesh(m));
+    }
+
     /// The background of a part of the window.
     pub fn card(&self, x: i8, y: i8) -> egui::Frame {
         let f = egui::Frame::new().fill(self.panel).inner_margin(egui::Margin::symmetric(x, y));

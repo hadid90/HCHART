@@ -64,7 +64,7 @@ fn chip(ui: &mut Ui, pal: &Palette, text: &str, on: bool) -> egui::Response {
 }
 
 /// The shine along the upper edge of glass.
-fn gloss(p: &egui::Painter, r: Rect, k: f32) {
+pub(crate) fn gloss(p: &egui::Painter, r: Rect, k: f32) {
     let mut m = egui::Mesh::default();
     let y = r.top() + 0.5;
     for (x, a) in [(r.left(), 0.0), (r.center().x, k), (r.right(), 0.0)] {

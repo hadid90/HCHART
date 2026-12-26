@@ -1,5 +1,7 @@
 //! Controls for fingers: full pages, sheets that rise from the bottom edge, and large rows. Phones
 //! use them wherever a computer shows a small window or menu.
+use crate::phone::gloss;
+use crate::theme::Palette;
 use crate::widgets::icon_button;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Area, Color32, CornerRadius, FontId, Id, Order, Popup, Rect, RichText, Sense, Shape, Ui, UiBuilder};
 use egui_phosphor::regular as ic;
@@ -13,8 +15,11 @@ pub fn touch() -> bool {
 }
 
 /// Called once per frame, with the part of the screen that system bars and the keyboard leave free.
-pub fn begin(ctx: &egui::Context, on: bool, room: Rect) {
-    ctx.data_mut(|d| d.insert_temp(Id::new("room"), room));
+pub fn begin(ctx: &egui::Context, on: bool, room: Rect, pal: Palette) {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("room"), room);
+        d.insert_temp(Id::new("pal"), pal);
+    });
     if TOUCH.swap(on, Ordering::Relaxed) != on {
         // A long press answers as fast as elsewhere on Android.
         ctx.options_mut(|o| o.input_options.max_click_duration = if on { 0.45 } else { 0.8 });
@@ -25,6 +30,11 @@ fn room(ctx: &egui::Context) -> Rect {
     ctx.data(|d| d.get_temp(Id::new("room"))).unwrap_or_else(|| ctx.content_rect())
 }
 
+/// The colours, if the app has its glass look.
+fn glass(ctx: &egui::Context) -> Option<Palette> {
+    ctx.data(|d| d.get_temp::<Palette>(Id::new("pal"))).filter(|p| p.glass)
+}
+
 /// `x` on a computer; on a phone the page around it scrolls, so there is no limit.
 pub fn tall(x: f32) -> f32 {
     if touch() { f32::INFINITY } else { x }
@@ -32,7 +42,13 @@ pub fn tall(x: f32) -> f32 {
 
 /// Sizes that suit a finger.
 fn roomy(ui: &mut Ui) {
+    let glass = glass(ui.ctx());
     let s = ui.style_mut();
+    if let Some(pal) = glass {
+        // Fields and boxes let the backdrop through as well.
+        s.visuals.extreme_bg_color = if pal.dark { Color32::from_black_alpha(80) } else { Color32::from_white_alpha(170) };
+        s.visuals.widgets.inactive.bg_fill = if pal.dark { Color32::from_white_alpha(45) } else { Color32::from_black_alpha(35) };
+    }
     s.spacing.item_spacing = vec2(8.0, 8.0);
     s.spacing.button_padding = vec2(14.0, 10.0);
     s.spacing.interact_size = vec2(44.0, 44.0);
@@ -61,7 +77,11 @@ pub fn page(ctx: &egui::Context, id: Id, title: &str, scroll: bool, add: impl Fn
     let mut open = true;
     Area::new(id).order(Order::Foreground).fixed_pos(full.min).constrain(false).fade_in(false).show(ctx, |ui| {
         ui.allocate_rect(full, Sense::click_and_drag());
-        ui.painter().rect_filled(full, 0.0, ui.visuals().window_fill.to_opaque());
+        let glass = glass(ctx);
+        match glass {
+            Some(pal) => pal.backdrop(ui.painter(), full, full, 0.0, false),
+            None => _ = ui.painter().rect_filled(full, 0.0, ui.visuals().window_fill.to_opaque()),
+        }
         ui.scope_builder(UiBuilder::new().max_rect(room.shrink2(vec2(14.0, 6.0))), |ui| {
             ui.set_clip_rect(room);
             ui.horizontal(|ui| {
@@ -70,6 +90,13 @@ pub fn page(ctx: &egui::Context, id: Id, title: &str, scroll: bool, add: impl Fn
                 ui.add(egui::Label::new(RichText::new(title).size(20.0).strong()).truncate());
             });
             ui.add_space(6.0);
+            if let Some(pal) = glass {
+                // One pane of glass holds the page.
+                let r = ui.available_rect_before_wrap().expand2(vec2(8.0, 0.0));
+                ui.painter().rect(r, 14.0, pal.panel, egui::Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                gloss(ui.painter(), r.shrink2(vec2(16.0, 0.0)), 0.35);
+                ui.add_space(8.0);
+            }
             let close = if scroll {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     let close = closable(ui, add);
@@ -98,6 +125,7 @@ pub fn sheet(ctx: &egui::Context, id: Id, title: &str, dim: bool, part: f32, add
     let body = Rect::from_min_max(pos2(left, room.bottom() - height), pos2(left + width, full.bottom()));
     let all = if dim { full } else { body };
     let mut open = true;
+    let glass = glass(ctx);
     Area::new(id).order(Order::Foreground).fixed_pos(all.min).constrain(false).show(ctx, |ui| {
         if known.is_none() {
             // The first pass only finds out how high the sheet is.
@@ -106,14 +134,20 @@ pub fn sheet(ctx: &egui::Context, id: Id, title: &str, dim: bool, part: f32, add
         }
         let back = ui.allocate_rect(all, Sense::click_and_drag());
         if dim {
-            ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(140));
+            ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(if glass.is_some() { 105 } else { 140 }));
             open &= !back.clicked();
         }
         ui.interact(body, id.with("body"), Sense::click_and_drag());
         let top = CornerRadius { nw: 18, ne: 18, sw: 0, se: 0 };
         let edge = ui.visuals().window_stroke;
-        ui.painter().add(Shape::rect_filled(body, top, ui.visuals().window_fill.to_opaque()));
-        ui.painter().rect_stroke(body, top, edge, egui::StrokeKind::Inside);
+        match glass {
+            Some(pal) => pal.backdrop(ui.painter(), full, body, 18.0, true),
+            None => _ = ui.painter().add(Shape::rect_filled(body, top, ui.visuals().window_fill.to_opaque())),
+        }
+        ui.painter().rect_stroke(body, top, edge, egui::StrokeKind::Middle);
+        if glass.is_some() {
+            gloss(ui.painter(), body.shrink2(vec2(18.0, 0.0)), 0.6);
+        }
         let inside = Rect::from_min_max(body.min + vec2(14.0, 0.0), pos2(body.right() - 14.0, body.top() + most));
         let used = ui.scope_builder(UiBuilder::new().max_rect(inside), |ui| {
             let (h, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());

@@ -385,13 +385,20 @@ impl App {
         };
         let (glass, see) = (s.glass, s.see_through / 100.0);
         let p = Palette::new(dark, accent);
-        let p = if glass { p.glassy(see) } else { p };
-        if force || p != self.pal {
-            p.apply(ctx);
+        let look = |clear: bool| match glass {
+            true if clear => p.glassy(see),
+            true => p.glassy(see).tinted(),
+            false => p,
+        };
+        if force || look(self.clear) != self.pal {
             #[cfg(windows)]
             if let Some(g) = self.glass {
                 self.clear = g.apply(glass, dark, [p.accent.r(), p.accent.g(), p.accent.b()]);
+                // Pictures of a test have no desktop behind them.
+                self.clear &= !(cfg!(feature = "uitest") && std::env::var_os("HCHART_PAINTED").is_some());
             }
+            let p = look(self.clear);
+            p.apply(ctx);
             platform::bars(dark);
             self.pal = p;
         }
@@ -2222,24 +2229,6 @@ impl App {
     }
 }
 
-/// Two wide patches of the accent colour that fade out.
-fn glow(p: &egui::Painter, r: Rect, pal: &Palette) {
-    let mut m = egui::Mesh::default();
-    let size = r.size().max_elem() * 0.75;
-    for (at, k) in [(r.right_top(), 0.22), (r.left_bottom(), 0.14)] {
-        let c = m.vertices.len() as u32;
-        m.colored_vertex(at, pal.accent.gamma_multiply(k));
-        for i in 0..=48 {
-            let a = i as f32 / 48.0 * std::f32::consts::TAU;
-            m.colored_vertex(at + vec2(a.cos(), a.sin()) * size, Color32::TRANSPARENT);
-            if i > 0 {
-                m.add_triangle(c, c + i, c + i + 1);
-            }
-        }
-    }
-    p.add(egui::Shape::mesh(m));
-}
-
 /// The outer few pixels change the size of the window.
 fn window_edges(ctx: &egui::Context) {
     use egui::{CursorIcon as C, ResizeDirection as D};
@@ -2301,11 +2290,12 @@ impl eframe::App for App {
         let before = self.snapshot();
 
         let pal = self.pal;
-        // Glass needs the desktop behind it. Where that is not possible, a soft glow stands in.
+        // Glass needs the desktop behind it. Where that is not possible, a painted one stands in.
         let back = ctx.layer_painter(egui::LayerId::background());
-        back.rect_filled(ctx.viewport_rect(), 0.0, if pal.glass && !self.clear { pal.solid.to_opaque() } else { pal.base });
         if pal.glass && !self.clear {
-            glow(&back, ctx.viewport_rect(), &pal);
+            pal.backdrop(&back, ctx.viewport_rect(), ctx.viewport_rect(), 0.0, false);
+        } else {
+            back.rect_filled(ctx.viewport_rect(), 0.0, pal.base);
         }
         #[cfg(not(target_os = "android"))]
         egui::TopBottomPanel::top("title").frame(egui::Frame::new()).exact_height(32.0).show_separator_line(false).show(ctx, |ui| self.title_bar(ui));
@@ -2328,7 +2318,7 @@ impl eframe::App for App {
         let room = ctx.content_rect();
         self.phone = room.width() < 640.0 || (cfg!(target_os = "android") && room.size().min_elem() < 560.0);
         let free = ctx.available_rect();
-        touch::begin(ctx, self.phone || cfg!(target_os = "android"), free);
+        touch::begin(ctx, self.phone || cfg!(target_os = "android"), free, pal);
         if self.phone {
             self.phone_ui(ctx);
         } else {
