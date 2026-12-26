@@ -13,6 +13,13 @@ tap_text() {
 }
 # Holds a finger down.
 hold() { adb shell input swipe "$1" "$2" "$1" "$2" 900; sleep 2; }
+# Puts the words on the screen into the public notes of the run.
+say() {
+  adb shell uiautomator dump /sdcard/ui.xml > /dev/null
+  adb shell cat /sdcard/ui.xml > "shots/$1.xml"
+  words=$(grep -oE ' text="[^"]+"' "shots/$1.xml" | sed 's/^ text="//; s/"$//' | tr '\n' '|')
+  echo "::notice title=$1::$words"
+}
 tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
 adb root
 adb wait-for-device
@@ -51,33 +58,33 @@ sleep 2
 shot 1-lists-again
 tap 400 726 8       # Ethereum
 shot 1-chart
-tap 853 187         # drawing tools
-tap 58 508          # trend line
+tap 800 130         # drawing tools
+tap 82 487          # trend line
 adb shell input swipe 400 1300 800 900 600
 sleep 1
-tap 58 784          # horizontal line
+tap 82 826          # horizontal line
 tap 700 1800 1
 shot 2-drawing
-tap 58 1335         # text
+tap 82 1502         # text
 tap 500 700 2
 adb shell input text "Hello"
 sleep 1
 shot 2-text
 tap 800 1000 2
 shot 2-text-done
-tap 58 1427 1       # measure
+tap 82 1615 1       # measure
 adb shell input swipe 400 1300 800 900 600
 sleep 1
 shot 2-measure
 tap 500 1700 1
-tap 912 187 2       # indicators
+tap 905 130 2       # indicators
 shot 3-indicators
-tap 400 330 4       # the first one
-tap 200 420 3       # its name on the chart
+tap 400 250 4       # the first one
+tap 200 410 3       # its name on the chart
 shot 3-indicator
 adb shell input keyevent KEYCODE_BACK
 sleep 1
-tap 1021 187 2      # everything else
+tap 1010 130 2      # everything else
 shot 3-more
 adb shell input keyevent KEYCODE_BACK
 sleep 1
@@ -86,7 +93,7 @@ shot 4-market
 adb shell input swipe 500 1900 500 500 300
 sleep 2
 shot 4-market-more
-tap 370 290 3       # news
+tap 342 222 3       # news
 shot 4-news
 adb shell input keyevent KEYCODE_BACK
 sleep 1
@@ -110,14 +117,16 @@ shot 5-settings
 adb shell input swipe 500 1500 500 700 300
 sleep 2
 shot 5-settings-more
-tap 247 1255 4      # add the widget
+tap 278 1186 4      # add the widget
 shot 6-pin
 tap_text "Add (automatically|to home screen)"
 adb shell input keyevent KEYCODE_HOME
 sleep 12
 shot 6-widget
+say widget
 tap_text "Widget settings"
 shot 6-setup
+say setup
 tap_text Stocks
 tap_text "1 minute"
 adb shell input swipe 500 1700 500 700 300
@@ -126,6 +135,15 @@ shot 6-setup-more
 tap_text Done
 sleep 8
 shot 6-widget-stocks
+say widget-own-sections
+tap_text "Widget settings"
+tap_text "Asset type"
+adb shell input swipe 500 1700 500 700 300
+sleep 1
+tap_text Done
+sleep 8
+shot 6-widget-types
+say widget-by-type
 adb shell cmd uimode night yes
 sleep 2
 tap_text "Update now"
@@ -158,3 +176,4 @@ adb logcat -d > shots/log.txt
 grep -E "FATAL|panicked|AndroidRuntime: |RustStdoutStderr|backtrace" shots/log.txt | head -40 || true
 grep -q "NOT RUNNING" shots/pid.txt && exit 1
 grep "first frame" shots/log.txt
+grep -qi 'text="Crypto"' shots/widget.xml || { echo "::error::The widget has no groups"; exit 1; }
