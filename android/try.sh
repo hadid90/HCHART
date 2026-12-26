@@ -11,6 +11,8 @@ tap_text() {
   echo "$1: $at"
   [ -n "$at" ] && set -- $at && tap $((($1 + $3) / 2)) $((($2 + $4) / 2)) 3
 }
+# Holds a finger down.
+hold() { adb shell input swipe "$1" "$2" "$1" "$2" 900; sleep 2; }
 tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
 adb root
 adb wait-for-device
@@ -34,7 +36,20 @@ adb shell debuggerd -b "$PID" > shots/threads.txt
 adb shell top -b -n 1 -m 12 > shots/top.txt
 sleep 10
 shot 1-lists
-tap 400 789 8       # the third asset: Ethereum
+hold 400 726        # Ethereum, the second asset under Crypto
+shot 1-hold
+adb shell input keyevent KEYCODE_BACK
+sleep 1
+tap 880 197 4       # add an asset, with the keyboard up
+adb shell input text "rate"
+sleep 5
+shot 1-search
+adb shell input keyevent KEYCODE_BACK
+sleep 1
+adb shell input keyevent KEYCODE_BACK
+sleep 2
+shot 1-lists-again
+tap 400 726 8       # Ethereum
 shot 1-chart
 tap 853 187         # drawing tools
 tap 58 508          # trend line
@@ -55,6 +70,13 @@ adb shell input swipe 400 1300 800 900 600
 sleep 1
 shot 2-measure
 tap 500 1700 1
+tap 912 187 2       # indicators
+shot 3-indicators
+tap 400 330 4       # the first one
+tap 200 420 3       # its name on the chart
+shot 3-indicator
+adb shell input keyevent KEYCODE_BACK
+sleep 1
 tap 1021 187 2      # everything else
 shot 3-more
 adb shell input keyevent KEYCODE_BACK

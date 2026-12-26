@@ -70,6 +70,9 @@ mod imp {
 
     pub fn lists_changed() {}
 
+    /// The short vibration of a long press.
+    pub fn buzz() {}
+
     pub fn add_widget(_: Sender<Msg>, _: eframe::egui::Context) {}
 }
 
@@ -121,6 +124,10 @@ mod imp {
     /// Let the widgets show the lists as they are now.
     pub fn lists_changed() {
         let _ = java(|env, a| env.call_method(a, "listsChanged", "()V", &[]).map(|_| ()));
+    }
+
+    pub fn buzz() {
+        let _ = java(|env, a| env.call_method(a, "buzz", "()V", &[]).map(|_| ()));
     }
 
     pub fn add_widget(tx: Sender<Msg>, ctx: egui::Context) {
@@ -197,6 +204,12 @@ mod imp {
     pub extern "system" fn Java_io_github_hadid90_hchart_ListWidget_describe<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, symbols: JString<'a>) -> JString<'a> {
         let s = text(&mut env, &symbols);
         env.new_string(crate::widget::describe(&s)).unwrap_or_default()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_hadid90_hchart_ListWidget_arrange<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, items: JString<'a>, mode: jni::sys::jint) -> JString<'a> {
+        let s = text(&mut env, &items);
+        env.new_string(crate::widget::arrange(&s, mode)).unwrap_or_default()
     }
 
     #[no_mangle]

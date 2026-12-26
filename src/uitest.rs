@@ -1,6 +1,6 @@
 //! Replays a script of mouse and keyboard input inside the app, for UI tests.
 //! Run with `cargo run --features uitest` and HCHART_SCRIPT set to a file. One command per line:
-//! wait MS | move X Y | down | up | click X Y | tap X Y | dbl X Y | rclick X Y | drag X1 Y1 X2 Y2 | wheel DY
+//! wait MS | move X Y | down | up | click X Y | tap X Y | press X Y | dbl X Y | rclick X Y | drag X1 Y1 X2 Y2 | wheel DY
 //! hold shift|ctrl|none | key NAME [alt|ctrl|shift...] | text WORDS | shot FILE | quit
 use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2};
 use std::collections::VecDeque;
@@ -10,6 +10,8 @@ enum Act {
     Move(Pos2),
     Button(PointerButton, bool),
     Tap(Pos2),
+    /// A finger that comes down, or leaves.
+    Finger(Pos2, bool),
     Wheel(f32),
     Key(Key, Modifiers),
     Text(String),
@@ -53,6 +55,13 @@ impl Script {
                 }
                 "tap" => {
                     q.push_back(Act::Tap(pos2(n[0], n[1])));
+                    q.push_back(Act::Wait(0.15));
+                }
+                "press" => {
+                    let p = pos2(n[0], n[1]);
+                    q.push_back(Act::Finger(p, true));
+                    q.push_back(Act::Wait(0.7));
+                    q.push_back(Act::Finger(p, false));
                     q.push_back(Act::Wait(0.15));
                 }
                 "drag" => {
@@ -123,6 +132,15 @@ impl Script {
                     raw.events.push(Event::PointerButton { pos, button, pressed, modifiers });
                 }
                 raw.events.push(Event::PointerGone);
+            }
+            Act::Finger(pos, pressed) => {
+                let phase = if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End };
+                raw.events.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None });
+                raw.events.push(Event::PointerMoved(pos));
+                raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
+                if !pressed {
+                    raw.events.push(Event::PointerGone);
+                }
             }
             Act::Wheel(y) => raw.events.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, y), modifiers }),
             Act::Key(key, modifiers) => {

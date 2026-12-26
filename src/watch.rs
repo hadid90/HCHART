@@ -2,10 +2,57 @@
 use crate::app::{App, Confirm, Dialog, NameFor, Pick};
 use crate::data::Quote;
 use crate::model::*;
-use crate::store::{Col, Group, WatchView, SECTION};
+use crate::store::{Col, Group, WatchView, FLAGS, SECTION};
+use crate::touch::{self, touch};
 use crate::widgets::icon_button;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
+
+/// Some rows of a list under one heading.
+struct Part {
+    title: String,
+    /// What folding remembers.
+    key: String,
+    /// The place of a custom section in the list.
+    at: Option<usize>,
+    members: Vec<usize>,
+}
+
+/// Where a row can go within its part of the list.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum To {
+    Top,
+    Up,
+    Down,
+    Bottom,
+}
+
+/// The place in front of which row `i` has to go. `members` is its part of the list; with `n`, the
+/// length of the whole list, it may also step over the edge into the next part.
+fn target(members: &[usize], i: usize, n: Option<usize>, to: To) -> Option<usize> {
+    let k = members.iter().position(|m| *m == i)?;
+    let last = members.len() - 1;
+    match to {
+        To::Top | To::Up if k > 0 => Some(if to == To::Top { members[0] } else { members[k - 1] }),
+        To::Bottom | To::Down if k < last => Some(if to == To::Bottom { members[last] } else { members[k + 1] } + 1),
+        To::Up if n.is_some() && i > 0 => Some(i - 1),
+        To::Down if n.is_some_and(|n| i + 1 < n) => Some(i + 2),
+        _ => None,
+    }
+}
+
+/// Put row `a` in front of row `b`.
+fn put(items: &mut Vec<SymbolRef>, a: usize, b: usize) {
+    if a < items.len() {
+        let s = items.remove(a);
+        let b = if b > a { b - 1 } else { b };
+        items.insert(b.min(items.len()), s);
+    }
+}
+
+pub fn flag_color(f: u8) -> Option<Color32> {
+    FLAGS.get(f as usize).map(|f| Color32::from_rgb(f.1[0], f.1[1], f.1[2]))
+}
 
 enum Row {
     /// Title, key for folding, number of symbols, and the place of a custom section in the list.
@@ -106,7 +153,11 @@ impl App {
     fn group_of(&self, symbol: &str) -> String {
         let info = self.infos.get(symbol);
         let own = |x: &str| Some(x.to_string());
-        let s = match self.store.settings.watch.group {
+        if self.phone && self.grouping() == Group::Kind {
+            return asset_type(symbol, info.map_or("", |i| &i.kind)).into();
+        }
+        let s = match self.grouping() {
+            Group::Flag => self.store.flags.get(symbol).and_then(|f| FLAGS.get(*f as usize)).map(|f| f.0.to_string()),
             Group::Currency if symbol.starts_with(GRAM) => own(&symbol[GRAM.len()..]),
             Group::Currency if symbol == TOTAL3 => own("USD"),
             Group::Currency => info.map(|i| i.currency.clone()),
@@ -123,32 +174,48 @@ impl App {
         s.filter(|s| !s.is_empty()).unwrap_or_else(|| "Other".into())
     }
 
-    fn rows(&mut self) -> Vec<Row> {
-        let v = self.store.settings.watch.clone();
+    /// What the open list is grouped by.
+    pub(crate) fn grouping(&self) -> Group {
+        let s = &self.store.settings;
+        if !self.phone {
+            return s.watch.group;
+        }
+        let own = self.store.lists[self.store.list].has_sections();
+        s.phone_group.unwrap_or(if own { Group::Sections } else { Group::Kind })
+    }
+
+    /// The open list with its groups in the order of the screen, folded ones included.
+    fn parts(&self) -> Vec<Part> {
+        let v = &self.store.settings.watch;
+        let by = self.grouping();
         let list = &self.store.lists[self.store.list];
         let items = &list.items;
-        // Title, key, section place, members.
-        let mut groups: Vec<(String, String, Option<usize>, Vec<usize>)> = vec![(String::new(), String::new(), None, vec![])];
+        let part = |title: &str, key: &str, at| Part { title: title.into(), key: key.into(), at, members: vec![] };
+        let mut groups = vec![part("", "", None)];
         for (i, s) in items.iter().enumerate() {
             let head = s.symbol.strip_prefix(SECTION);
-            match (v.group, head) {
-                (Group::Sections, Some(t)) => groups.push((t.into(), s.symbol.clone(), Some(i), vec![])),
+            match (by, head) {
+                (Group::Sections, Some(t)) => groups.push(part(t, &s.symbol, Some(i))),
                 (_, Some(_)) => {}
-                (Group::None | Group::Sections, None) => groups.last_mut().unwrap().3.push(i),
+                (Group::None | Group::Sections, None) => groups.last_mut().unwrap().members.push(i),
                 _ => {
                     let g = self.group_of(&s.symbol);
-                    match groups.iter_mut().find(|x| x.0 == g) {
-                        Some(x) => x.3.push(i),
-                        None => groups.push((g.clone(), g, None, vec![i])),
+                    match groups.iter_mut().find(|x| x.title == g) {
+                        Some(x) => x.members.push(i),
+                        None => groups.push(Part { members: vec![i], ..part(&g, &g, None) }),
                     }
                 }
             }
         }
-        if !matches!(v.group, Group::None | Group::Sections) {
-            groups.sort_by_key(|g| (g.0 == "Other", g.0.to_lowercase()));
+        if !matches!(by, Group::None | Group::Sections) {
+            let known = |t: &str| match by {
+                Group::Flag => FLAGS.iter().position(|f| f.0 == t),
+                Group::Kind if self.phone => TYPES.iter().position(|x| *x == t),
+                _ => None,
+            };
+            groups.sort_by_key(|g| (g.title == "Other", known(&g.title), g.title.to_lowercase()));
         }
-        let mut rows = vec![];
-        for (title, key, at, mut members) in groups {
+        for Part { members, .. } in &mut groups {
             if let Some((col, desc)) = v.sort {
                 let label = |i: usize| if v.by_name { items[i].name.to_lowercase() } else { ticker(&items[i].symbol).to_lowercase() };
                 let num = |i: usize| -> Option<f64> {
@@ -174,6 +241,14 @@ impl App {
                     }
                 });
             }
+        }
+        groups
+    }
+
+    fn rows(&mut self) -> Vec<Row> {
+        let mut rows = vec![];
+        let list = &self.store.lists[self.store.list];
+        for Part { title, key, at, members } in self.parts() {
             if !title.is_empty() {
                 rows.push(Row::Head(title, key.clone(), members.len(), at));
             }
@@ -181,7 +256,8 @@ impl App {
                 rows.extend(members.into_iter().map(Row::Item));
             }
         }
-        if v.group == Group::Sector {
+        if self.grouping() == Group::Sector {
+            let items = &list.items;
             // Only companies have a sector, and it is not part of the price data.
             let ask: Vec<String> = items.iter().filter(|s| self.infos.get(&s.symbol).is_some_and(|i| i.kind == "Stocks") && !self.sectors.contains_key(&s.symbol)).map(|s| s.symbol.clone()).collect();
             for s in ask {
@@ -192,19 +268,40 @@ impl App {
         rows
     }
 
+    /// The open list as it looks on screen, with its headings turned into sections. Nothing when it
+    /// has sections of its own already.
+    pub(crate) fn arranged(&self) -> Option<Vec<SymbolRef>> {
+        let list = &self.store.lists[self.store.list];
+        if !self.phone || list.has_sections() {
+            return None;
+        }
+        let head = |p: &Part| (!p.title.is_empty()).then(|| SymbolRef::new(&format!("{SECTION}{}", p.title), &p.title));
+        Some(self.parts().iter().flat_map(|p| head(p).into_iter().chain(p.members.iter().map(|i| list.items[*i].clone()))).collect())
+    }
+
+    /// Where a symbol of the open list would go, if it can.
+    pub(crate) fn way(&self, i: usize, to: To) -> Option<usize> {
+        if self.store.settings.watch.sort.is_some() {
+            return None;
+        }
+        let n = matches!(self.grouping(), Group::Sections).then(|| self.store.lists[self.store.list].items.len());
+        self.parts().iter().find(|p| p.members.contains(&i)).and_then(|p| target(&p.members, i, n, to))
+    }
+
+    pub(crate) fn go_to(&mut self, i: usize, to: To) {
+        if let Some(b) = self.way(i, to) {
+            put(&mut self.store.lists[self.store.list].items, i, b);
+        }
+    }
+
     pub(crate) fn watch_menu(&mut self, ui: &mut Ui) {
         let head = |ui: &mut Ui, t: &str| {
             ui.separator();
             ui.label(RichText::new(t).size(10.5).color(self.pal.muted));
         };
         ui.set_min_width(190.0);
-        if self.phone {
-            ui.separator();
-            ui.checkbox(&mut self.store.settings.phone_table, "Table with columns");
-        } else {
-            ui.checkbox(&mut self.store.settings.watch.table, "Table view");
-        }
-        let table = if self.phone { self.store.settings.phone_table } else { self.store.settings.watch.table };
+        ui.checkbox(&mut self.store.settings.watch.table, "Table view");
+        let table = self.store.settings.watch.table;
         let v = &mut self.store.settings.watch;
         head(ui, "GROUP BY");
         ui.with_layout(egui::Layout::top_down_justified(Align::LEFT), |ui| {
@@ -236,7 +333,8 @@ impl App {
                 self.store.settings.show_watchlist = false;
             }
             let name = self.store.lists[self.store.list].name.clone();
-            ui.menu_button(RichText::new(format!("{name} {}", ic::CARET_DOWN)).strong().size(14.5), |ui| {
+            let open = ui.button(RichText::new(format!("{name} {}", ic::CARET_DOWN)).strong().size(14.5));
+            touch::menu(&open, &name, false, |ui| {
                 ui.set_min_width(170.0);
                 for i in 0..self.store.lists.len() {
                     let n = self.store.lists[i].name.clone();
@@ -260,7 +358,7 @@ impl App {
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let resp = icon_button(ui, ic::DOTS_THREE, 19.0, "Watchlist options", false);
-                egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.watch_menu(ui));
+                touch::menu(&resp, "Watchlist options", true, |ui| self.watch_menu(ui));
                 if icon_button(ui, ic::PLUS, 17.0, "Add a symbol", false).clicked() {
                     self.open_search(Pick::Watch, String::new());
                 }
@@ -304,10 +402,10 @@ impl App {
         });
         let list = &mut self.store.lists[self.store.list];
         match act {
-            Some(WatchAct::Move(a, b)) if a < list.items.len() => {
-                let s = list.items.remove(a);
-                let b = if b > a { b - 1 } else { b };
-                list.items.insert(b.min(list.items.len()), s);
+            Some(WatchAct::Move(a, b)) => put(&mut list.items, a, b),
+            Some(WatchAct::Menu(i)) => {
+                self.dialog = Some(Dialog::Asset(list.items[i].symbol.clone()));
+                crate::platform::buzz();
             }
             Some(WatchAct::Remove(i)) => {
                 list.items.remove(i);
@@ -326,7 +424,7 @@ impl App {
                 let s = list.items[i].clone();
                 self.open_chart(s);
             }
-            _ => {}
+            None => {}
         }
     }
 
@@ -367,8 +465,8 @@ impl App {
     fn watch_head(&mut self, ui: &mut Ui, title: &str, key: &str, n: usize, at: Option<usize>, act: &mut Option<WatchAct>) {
         let pal = self.pal;
         let closed = self.store.lists[self.store.list].closed.iter().any(|c| c == key);
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-        if resp.hovered() {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if touch() { 38.0 } else { 26.0 }), Sense::click());
+        if resp.hovered() && !touch() {
             ui.painter().rect_filled(r, 4.0, pal.raised);
         }
         let arrow = if closed { ic::CARET_RIGHT } else { ic::CARET_DOWN };
@@ -380,6 +478,12 @@ impl App {
         }
         if let Some(i) = at {
             self.drop_here(ui, r, i + 1, act);
+            if touch() {
+                if resp.long_touched() || resp.secondary_clicked() {
+                    *act = Some(WatchAct::Menu(i));
+                }
+                return;
+            }
             resp.context_menu(|ui| {
                 if ui.button("Rename section...").clicked() {
                     *act = Some(WatchAct::Section(i, false));
@@ -498,6 +602,9 @@ impl App {
             };
             ui.painter().circle_filled(pos2(r.left() + 3.5, r.center().y), if current { 0.0 } else { 2.0 }, c);
         }
+        if touch() {
+            self.flag_mark(ui, r, &s.symbol);
+        }
         let when = state.map_or(String::new(), |s| format!("\n{}", s.text));
         let resp = resp.on_hover_text(if s.name.is_empty() { s.symbol.clone() } else { format!("{}\n{}", s.name, s.symbol) } + &when);
         if over {
@@ -515,8 +622,29 @@ impl App {
         }
     }
 
+    /// The colour flag of a symbol at the left edge of its row.
+    pub(crate) fn flag_mark(&self, ui: &Ui, r: Rect, symbol: &str) {
+        let Some(c) = self.store.flags.get(symbol).and_then(|f| flag_color(*f)) else { return };
+        // The list has a margin of its own at the left, so the flag reaches into it.
+        let (x, y) = (r.left() - 7.0, r.center().y);
+        let mut m = egui::Mesh::default();
+        for p in [pos2(x, y - 8.0), pos2(x + 11.0, y - 8.0), pos2(x + 7.0, y), pos2(x + 11.0, y + 8.0), pos2(x, y + 8.0)] {
+            m.colored_vertex(p, c);
+        }
+        for k in [[0, 1, 2], [0, 2, 4], [2, 3, 4]] {
+            m.add_triangle(k[0], k[1], k[2]);
+        }
+        ui.painter().with_clip_rect(ui.clip_rect().expand2(vec2(8.0, 0.0))).add(egui::Shape::mesh(m));
+    }
+
     /// Right-click on a row, or a long press.
     pub(crate) fn item_menu(&self, resp: &egui::Response, i: usize, act: &mut Option<WatchAct>) {
+        if touch() {
+            if resp.long_touched() || resp.secondary_clicked() {
+                *act = Some(WatchAct::Menu(i));
+            }
+            return;
+        }
         let n = self.store.lists[self.store.list].items.len();
         let own = self.own_order();
         let sections = self.store.settings.watch.group == Group::Sections;
@@ -539,10 +667,38 @@ impl App {
 
 pub(crate) enum WatchAct {
     Open(usize),
+    /// Everything that can be done with a row, as a sheet.
+    Menu(usize),
     /// Put a row in front of another one.
     Move(usize, usize),
     Remove(usize),
     Fold(String),
     /// Name a section: at this place, and whether it is a new one.
     Section(usize, bool),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_move_within_their_part_of_the_list() {
+        let go = |members: &[usize], i, n, to| {
+            let mut l: Vec<_> = ["a", "b", "c", "d", "e"].map(|s| SymbolRef::new(s, s)).into();
+            let b = target(members, i, n, to)?;
+            put(&mut l, i, b);
+            Some(l.iter().map(|s| s.symbol.as_str()).collect::<String>())
+        };
+        // Coins at places 0, 2 and 4, with other things between them.
+        let coins = [0, 2, 4];
+        assert_eq!(go(&coins, 4, None, To::Top).unwrap(), "eabcd");
+        assert_eq!(go(&coins, 4, None, To::Up).unwrap(), "abecd");
+        assert_eq!(go(&coins, 0, None, To::Down).unwrap(), "bcade");
+        assert_eq!(go(&coins, 0, None, To::Bottom).unwrap(), "bcdea");
+        assert!(go(&coins, 0, None, To::Up).is_none() && go(&coins, 4, None, To::Bottom).is_none());
+        // Own sections: a step can lead over the heading into the next one.
+        assert_eq!(go(&[2, 3], 2, Some(5), To::Up).unwrap(), "acbde");
+        assert_eq!(go(&[2, 3], 3, Some(5), To::Down).unwrap(), "abced");
+        assert!(go(&[2, 3], 2, Some(5), To::Top).is_none() && go(&[4], 4, Some(5), To::Down).is_none());
+    }
 }

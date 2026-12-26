@@ -22,6 +22,7 @@ public class WidgetSetup extends Activity {
     private static final int[] EVERY = {1, 5, 15, 30, 60, 0};
     private static final String[] EVERY_NAMES = {"1 minute", "5 minutes", "15 minutes", "30 minutes", "1 hour", "Only by hand"};
     private static final String[] LOOKS = {"Like the app", "Dark", "Light"};
+    private static final String[] GROUPS = {"Automatic", "Asset type", "My sections", "No groups"};
     private static final int TEXT = 0xFFE6E9F0;
     private static final int MUTED = 0xFF9EA2AE;
 
@@ -30,6 +31,7 @@ public class WidgetSetup extends Activity {
     private int list;
     private int every;
     private int look;
+    private int group;
 
     private interface Choose {
         void at(int i);
@@ -66,6 +68,7 @@ public class WidgetSetup extends Activity {
             }
         }
         look = p.getInt("look" + id, 0);
+        group = p.getInt("group" + id, 0);
 
         LinearLayout all = new LinearLayout(this);
         all.setOrientation(LinearLayout.VERTICAL);
@@ -80,6 +83,11 @@ public class WidgetSetup extends Activity {
         } else {
             choices(card, names, names.length > 3 ? 2 : 1, list, i -> list = i);
         }
+        card = card(all, "Group by");
+        choices(card, GROUPS, 2, group, i -> group = i);
+        TextView how = label("Automatic sorts by type, such as crypto, stocks and currencies. A list with your own sections keeps those.", 12.5f, MUTED);
+        how.setPadding(dp(2), dp(8), 0, 0);
+        card.addView(how);
         card = card(all, "Update the prices every");
         choices(card, EVERY_NAMES, 2, every, i -> every = i);
         TextView note = label("Android may stretch this a little. While the screen is off the widget rests, and catches up when you turn it on. The round arrow on the widget updates it at once.", 12.5f, MUTED);
@@ -106,7 +114,7 @@ public class WidgetSetup extends Activity {
             if (names.length > 0) {
                 e.putString("list" + id, names[list]).putInt("place" + id, list);
             }
-            e.putInt("every" + id, EVERY[every]).putInt("look" + id, look).putInt("see" + id, bar.getProgress()).commit();
+            e.putInt("every" + id, EVERY[every]).putInt("look" + id, look).putInt("group" + id, group).putInt("see" + id, bar.getProgress()).commit();
             ListWidget.update(this, new int[] {id}, null);
             setResult(RESULT_OK, new Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id));
             finish();

@@ -60,6 +60,12 @@ public class WidgetRows extends RemoteViewsService {
             down = ListWidget.color(s == null ? null : s.optJSONArray("down"), 0xFFEF5350);
             try {
                 ListWidget.load();
+                SharedPreferences quotes = c.getSharedPreferences("quotes", Context.MODE_PRIVATE);
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject o = items.getJSONObject(i);
+                    o.put("kind", new JSONObject(quotes.getString(o.optString("symbol"), "{}")).optString("kind"));
+                }
+                items = new JSONArray(ListWidget.arrange(items.toString(), ListWidget.prefs(c).getInt("group" + id, 0)));
                 about = new JSONObject(ListWidget.describe(ListWidget.symbols(l).toString()));
             } catch (Exception | UnsatisfiedLinkError e) {
                 about = new JSONObject();

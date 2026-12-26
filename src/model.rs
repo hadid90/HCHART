@@ -160,6 +160,40 @@ pub fn ticker(symbol: &str) -> String {
     }
 }
 
+/// Asset types in the order in which lists show them.
+pub const TYPES: [&str; 8] = ["Crypto", "Stocks", "Funds", "Indices", "Commodities", "Currencies", "Rates", "Other"];
+
+/// The type of an asset. `kind` is what the price source calls it, or empty while that is not known.
+pub fn asset_type(symbol: &str, kind: &str) -> &'static str {
+    if symbol == BTC_DOM || symbol == TOTAL3 {
+        return "Crypto";
+    }
+    if symbol.starts_with(GRAM) {
+        return "Commodities";
+    }
+    if [FED, "^TNX", "^IRX", "^FVX", "^TYX"].contains(&symbol) {
+        return "Rates";
+    }
+    if let Some(root) = symbol.strip_suffix("=F") {
+        return match root {
+            "ES" | "NQ" | "YM" | "RTY" | "MES" | "MNQ" | "MYM" | "M2K" => "Indices",
+            "BTC" | "ETH" | "MBT" | "MET" | "SOL" | "MSL" | "QSOL" | "XRP" | "MXP" => "Crypto",
+            "ZB" | "ZN" | "ZF" | "ZT" | "ZQ" | "UB" | "TN" | "SR1" | "SR3" | "ESR" | "EUS" | "AST" => "Rates",
+            "DX" | "6A" | "6B" | "6C" | "6E" | "6J" | "6L" | "6M" | "6N" | "6S" => "Currencies",
+            _ => "Commodities",
+        };
+    }
+    if let Some(t) = TYPES.iter().find(|t| **t == kind) {
+        return t;
+    }
+    match symbol.rsplit_once('-') {
+        _ if symbol.ends_with("=X") => "Currencies",
+        _ if symbol.starts_with('^') || symbol == "DX-Y.NYB" => "Indices",
+        Some((_, money)) if money.len() == 3 && money.bytes().all(|b| b.is_ascii_uppercase()) => "Crypto",
+        _ => "Stocks",
+    }
+}
+
 /// Markets that never close, so every new bar can start from a live price.
 pub fn always_open(symbol: &str) -> bool {
     symbol == BTC_DOM || symbol == TOTAL3 || (symbol.contains('-') && !symbol.starts_with(GRAM))
@@ -311,6 +345,14 @@ mod tests {
         let all = [("GC=F", "GOLD"), ("BTC-USD", "BTCUSD"), ("SUI20947-USD", "SUIUSD"), ("TRY=X", "USDTRY"), ("EURUSD=X", "EURUSD"), ("XAUG-USD", "GOLDGUSD"), ("BRK-B", "BRK-B"), ("2222.SR", "2222.SR"), ("C98-USD", "C98USD")];
         for (a, b) in all {
             assert_eq!(ticker(a), b);
+        }
+    }
+
+    #[test]
+    fn asset_types() {
+        let all = [("BTC-USD", "", "Crypto"), (TOTAL3, "", "Crypto"), ("GC=F", "Futures", "Commodities"), ("XAUG-USD", "", "Commodities"), ("NQ=F", "Futures", "Indices"), ("ZN=F", "Futures", "Rates"), ("TRY=X", "", "Currencies"), ("^GSPC", "", "Indices"), ("DX-Y.NYB", "Indices", "Indices"), ("^TNX", "Indices", "Rates"), (FED, "", "Rates"), ("2222.SR", "", "Stocks"), ("BRK-B", "", "Stocks"), ("SPY", "Funds", "Funds"), ("AAPL", "Stocks", "Stocks"), ("ABC", "Other", "Other")];
+        for (symbol, kind, want) in all {
+            assert_eq!(asset_type(symbol, kind), want, "{symbol}");
         }
     }
 

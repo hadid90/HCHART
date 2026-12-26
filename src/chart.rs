@@ -8,6 +8,7 @@ use crate::store::Settings;
 use crate::theme::Palette;
 use crate::view::*;
 use crate::widgets::{color_button, icon_button, look_bar, BarAction};
+use crate::touch::touch;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
 use serde::{Deserialize, Serialize};
@@ -1143,6 +1144,18 @@ fn indicator_row(ui: &mut Ui, ind: &Indicator, on: bool, narrow: bool, vals: Vec
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let title = if narrow { ind.kind.def().name.to_string() } else { ind.title() };
+        if touch() {
+            // One large target; hiding and removing are in the settings.
+            let color = if on { pal.text } else { pal.muted.gamma_multiply(0.7) };
+            let b = egui::Button::new(RichText::new(format!("{title}  {}", ic::CARET_DOWN)).size(12.5).color(color)).fill(pal.raised).corner_radius(8).min_size(vec2(0.0, 28.0));
+            if ui.add(b).clicked() {
+                act = Some(RowAct::Edit(ind.id));
+            }
+            for (t, c) in vals.into_iter().filter(|_| on) {
+                ui.label(RichText::new(t).size(12.0).color(c));
+            }
+            return;
+        }
         ui.label(RichText::new(title).size(12.0).color(if on { pal.text } else { pal.muted.gamma_multiply(0.7) }));
         let (eye, tip) = if on { (ic::EYE, "Hide") } else { (ic::EYE_SLASH, "Show") };
         if icon_button(ui, eye, 14.0, tip, false).clicked() {
@@ -1172,7 +1185,7 @@ fn legend(ui: &mut Ui, id: Id, main: Rect, panes: &[(usize, Rect)], st: &mut Cha
     let narrow = main.width() < 330.0;
     let values = |ind: &Indicator| if narrow { vec![] } else { f.values(&sym, ind, pal) };
     // The buttons of the window are at the right.
-    let r = Rect::from_min_max(main.min + vec2(10.0, 6.0), pos2(main.right() - if f.many { 56.0 } else { 32.0 }, main.bottom()));
+    let r = Rect::from_min_max(main.min + vec2(10.0, 6.0), pos2(main.right() - if f.many { 56.0 } else { 32.0 } + if touch() { 14.0 } else { 0.0 }, main.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(r).id_salt(id.with("legend")), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(main));
         ui.spacing_mut().item_spacing.y = 1.0;

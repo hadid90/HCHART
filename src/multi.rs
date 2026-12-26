@@ -7,7 +7,8 @@ use crate::indicators::Indicator;
 use crate::model::Tf;
 use crate::store::SECTION;
 use crate::widgets::icon_button;
-use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Id, Popup, Rect, RichText, Sense, Stroke, Ui};
+use crate::touch::{self, touch};
+use eframe::egui::{self, pos2, vec2, Align2, CursorIcon, Id, Rect, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
 use std::collections::BTreeSet;
 
@@ -99,7 +100,8 @@ impl App {
         if full.width() < 110.0 || full.height() < 60.0 {
             return;
         }
-        let b = Rect::from_min_size(pos2(right - 24.0, full.top() + 5.0), vec2(24.0, 22.0));
+        let size = if touch() { vec2(34.0, 32.0) } else { vec2(24.0, 22.0) };
+        let b = Rect::from_min_size(pos2(right - size.x, full.top() + 5.0), size);
         let pal = self.pal;
         let hot = self.phone || ui.rect_contains_pointer(full);
         let fade = if hot { 1.0 } else { 0.45 };
@@ -116,11 +118,11 @@ impl App {
         if menu.clicked() {
             self.store.work.active = i;
         }
-        Popup::menu(&menu).show(|ui| self.window_menu(ui, i, many));
+        touch::menu(&menu, "This chart", false, |ui| self.window_menu(ui, i, many));
         if !many {
             return;
         }
-        let g = b.translate(vec2(-25.0, 0.0));
+        let g = b.translate(vec2(-size.x - 1.0, 0.0));
         if self.solo.is_some() {
             let all = ui.interact(g, Id::new("window-all"), Sense::click());
             paint(ui, g, ic::ARROWS_IN, all.hovered());
@@ -175,7 +177,7 @@ impl App {
             if ui.button(format!("{g}  {t}")).clicked() {
                 self.solo = if solo { None } else { Some(i) };
             }
-            ui.menu_button(format!("{}  Swap with", ic::SWAP), |ui| {
+            touch::submenu(ui, format!("{}  Swap with", ic::SWAP), |ui| {
                 for k in (0..n).filter(|k| *k != i) {
                     if ui.button(format!("Window {}  ·  {}", k + 1, self.store.work.charts[k].sym.name)).clicked() {
                         self.swap(i, k);
@@ -184,7 +186,7 @@ impl App {
                 }
             });
             let on = self.picked.contains(&i) && self.picked.len() > 1;
-            if ui.button(format!("{}  {}", ic::SELECTION_ALL, if on { "Take out of the selection" } else { "Select (Shift + click)" })).clicked() {
+            if ui.button(format!("{}  {}", ic::SELECTION_ALL, if on { "Take out of the selection" } else { if touch() { "Select, to change several at once" } else { "Select (Shift + click)" } })).clicked() {
                 self.pick(i);
             }
         }
@@ -194,7 +196,7 @@ impl App {
         if from.is_empty() {
             ui.label(RichText::new("No other window or saved chart has any").size(11.5).color(pal.muted));
         } else {
-            ui.menu_button(format!("{}  Load from", ic::DOWNLOAD_SIMPLE), |ui| {
+            touch::submenu(ui, format!("{}  Load from", ic::DOWNLOAD_SIMPLE), |ui| {
                 for (t, l) in &from {
                     let n = l.len();
                     if ui.button(format!("{t}  ·  {n} {}", if n == 1 { "drawing" } else { "drawings" })).clicked() {
@@ -268,7 +270,7 @@ impl App {
                     ui.label(RichText::new(format!("{} {} charts", ic::SELECTION_ALL, g.len())).strong().color(pal.accent)).on_hover_text("What you change here, or on one of them, happens on all selected charts");
                     ui.separator();
                     let tf = self.chart().tf;
-                    ui.menu_button(format!("{} {}", tf.label(), ic::CARET_DOWN), |ui| {
+                    touch::menu_button(ui, format!("{} {}", tf.label(), ic::CARET_DOWN), "Timeframe", |ui| {
                         for t in Tf::ALL {
                             if ui.add(egui::Button::selectable(tf == t, t.label())).clicked() {
                                 self.chart().set_tf(t);
@@ -277,7 +279,7 @@ impl App {
                     });
                     let style = self.chart().style;
                     let label = ChartStyle::ALL.iter().find(|s| s.0 == style).map_or("", |s| s.1);
-                    ui.menu_button(format!("{label} {}", ic::CARET_DOWN), |ui| {
+                    touch::menu_button(ui, format!("{label} {}", ic::CARET_DOWN), "Chart style", |ui| {
                         for (s, name) in ChartStyle::ALL {
                             if ui.add(egui::Button::selectable(style == s, name)).clicked() {
                                 self.chart().style = s;

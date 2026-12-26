@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -165,6 +166,10 @@ public class MainActivity extends NativeActivity {
         if (r != null) {
             r.play();
         }
+    }
+
+    void buzz() {
+        runOnUiThread(() -> getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS));
     }
 
     /** Dark symbols in the status bar on a light theme, and the other way round. */

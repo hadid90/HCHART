@@ -4,8 +4,11 @@ use crate::chart::ChartStyle;
 use crate::hours::State;
 use crate::market::{ago, clip, gauge, mood_color, movers, Mover};
 use crate::model::*;
+use crate::drawings::{Drawing, Tool};
+use crate::store::{Col, Group, FLAGS, SECTION};
+use crate::touch;
 use crate::theme::Palette;
-use crate::watch::{badge, logo, WatchAct};
+use crate::watch::{badge, flag_color, logo, To, WatchAct};
 use crate::widgets::icon_button;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
@@ -34,6 +37,18 @@ pub(crate) const MAIN: [(&str, &str); 6] = [("^GSPC", "S&P 500"), ("^NDX", "Nasd
 
 fn f(size: f32) -> FontId {
     FontId::proportional(size)
+}
+
+/// A price as text that can be edited and read back.
+fn plain(symbol: &str, p: f64) -> String {
+    fmt_price(symbol, p).replace(',', "")
+}
+
+/// Reads what `plain` writes, and what people type: 1,234.5 or 600B.
+fn price_in(text: &str) -> Option<f64> {
+    let t = text.trim().replace([',', ' '], "").to_uppercase();
+    let (n, k) = [('T', 1e12), ('B', 1e9), ('M', 1e6), ('K', 1e3)].into_iter().find_map(|(c, k)| Some((t.strip_suffix(c)?, k))).unwrap_or((&t, 1.0));
+    n.parse::<f64>().ok().map(|x| x * k).filter(|x| x.is_finite() && *x > 0.0)
 }
 
 /// A pill that can be chosen.
@@ -105,7 +120,7 @@ impl App {
             Page::Chart => {
                 egui::TopBottomPanel::top("top").show_separator_line(line).frame(bar(4, 4)).show(ctx, |ui| self.chart_head(ui, wide));
                 if self.tools_open {
-                    egui::SidePanel::left("tools").show_separator_line(line).frame(bar(4, 6)).exact_width(44.0).resizable(false).show(ctx, |ui| {
+                    egui::SidePanel::left("tools").show_separator_line(line).frame(bar(4, 6)).exact_width(54.0).resizable(false).show(ctx, |ui| {
                         egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| self.tool_bar(ui));
                     });
                 }
@@ -155,16 +170,13 @@ impl App {
 
     fn lists_page(&mut self, ui: &mut Ui) {
         let pal = self.pal;
-        let name = self.store.lists[self.store.list].name.clone();
         ui.horizontal(|ui| {
             ui.label(RichText::new("My lists").strong().size(22.0));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let resp = icon_button(ui, ic::SLIDERS_HORIZONTAL, 24.0, "List options", false);
-                egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    let h = ui.ctx().content_rect().height() * 0.7;
-                    egui::ScrollArea::vertical().max_height(h).show(ui, |ui| self.phone_list_menu(ui, &name));
-                });
+                if icon_button(ui, ic::SLIDERS_HORIZONTAL, 24.0, "List options", false).clicked() {
+                    self.dialog = Some(Dialog::List);
+                }
                 if icon_button(ui, ic::PLUS_CIRCLE, 24.0, "Add a symbol", false).clicked() {
                     self.open_search(Pick::Watch, String::new());
                 }
@@ -178,8 +190,14 @@ impl App {
             ui.horizontal(|ui| {
                 for i in 0..self.store.lists.len() {
                     let name = self.store.lists[i].name.clone();
-                    if chip(ui, &pal, &name, i == self.store.list).clicked() {
+                    let resp = chip(ui, &pal, &name, i == self.store.list);
+                    if resp.clicked() {
                         self.store.list = i;
+                    }
+                    if resp.long_touched() || resp.secondary_clicked() {
+                        self.store.list = i;
+                        self.dialog = Some(Dialog::List);
+                        crate::platform::buzz();
                     }
                 }
                 if chip(ui, &pal, &format!("{} New list", ic::PLUS), false).clicked() {
@@ -191,30 +209,228 @@ impl App {
         self.watch_rows(ui);
     }
 
-    fn phone_list_menu(&mut self, ui: &mut Ui, name: &str) {
-        use crate::store::Col;
-        ui.set_min_width(200.0);
-        ui.spacing_mut().interact_size.y = 34.0;
-        ui.label(RichText::new(name).strong());
-        if ui.button(format!("{}  Rename list...", ic::PENCIL_SIMPLE)).clicked() {
-            self.ask_name(NameFor::RenameList, name);
-            ui.close();
+    /// The coin's logo, or a round badge with a letter.
+    pub(crate) fn face(&mut self, ui: &Ui, r: Rect, symbol: &str) {
+        match self.coin_id(symbol).and_then(|id| self.logo(ui.ctx(), id)) {
+            Some(t) => logo(ui, r, &t),
+            None => badge(ui.painter(), r, symbol),
         }
-        if ui.button(format!("{}  Add section...", ic::ROWS)).clicked() {
+    }
+
+    /// The options of the open list.
+    pub(crate) fn list_ui(&mut self, ui: &mut Ui) -> bool {
+        let pal = self.pal;
+        let name = self.store.lists[self.store.list].name.clone();
+        let mut keep = true;
+        if touch::row(ui, ic::PENCIL_SIMPLE, "Rename list", pal.text) {
+            self.ask_name(NameFor::RenameList, &name);
+            keep = false;
+        }
+        if touch::row(ui, ic::ROWS, "Add section", pal.text) {
             self.ask_name(NameFor::Section(usize::MAX, true), "");
-            ui.close();
+            keep = false;
         }
-        if ui.add_enabled(self.store.lists.len() > 1, egui::Button::new(format!("{}  Delete list...", ic::TRASH))).clicked() {
+        if self.store.lists.len() > 1 && touch::row(ui, ic::TRASH, "Delete list", self.change_color(-1.0)) {
             self.dialog = Some(Dialog::Confirm { text: format!("Delete the watchlist \"{name}\"?"), act: Confirm::DeleteList });
-            ui.close();
+            keep = false;
         }
-        ui.separator();
-        ui.label(RichText::new("SORT BY").size(10.5).color(self.pal.muted));
-        let sort = &mut self.store.settings.watch.sort;
-        for (v, t) in [(None, "My own order"), (Some((Col::Symbol, false)), "Name"), (Some((Col::Percent, true)), "Biggest rise"), (Some((Col::Percent, false)), "Biggest fall")] {
-            ui.radio_value(sort, v, t);
+        let head = |ui: &mut Ui, t: &str| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(t).size(12.0).color(pal.muted));
+        };
+        head(ui, "GROUP BY");
+        let s = &mut self.store.settings;
+        ui.horizontal_wrapped(|ui| {
+            for (g, t) in [(None, "Automatic"), (Some(Group::Kind), "Asset type"), (Some(Group::Sections), "My sections"), (Some(Group::Flag), "Color flag"), (Some(Group::Currency), "Currency"), (Some(Group::Sector), "Sector"), (Some(Group::Exchange), "Exchange"), (Some(Group::None), "No groups")] {
+                if chip(ui, &pal, t, s.phone_group == g).clicked() {
+                    s.phone_group = g;
+                }
+            }
+        });
+        if s.phone_group.is_none() {
+            ui.label(RichText::new("Groups by type, such as crypto, stocks and currencies. A list with your own sections keeps those.").size(12.5).color(pal.muted));
         }
-        self.watch_menu(ui);
+        head(ui, "SORT BY");
+        let w = &mut s.watch;
+        ui.horizontal_wrapped(|ui| {
+            for (v, t) in [(None, "My own order"), (Some((Col::Symbol, false)), "Name"), (Some((Col::Percent, true)), "Biggest rise"), (Some((Col::Percent, false)), "Biggest fall")] {
+                if chip(ui, &pal, t, w.sort == v).clicked() {
+                    w.sort = v;
+                }
+            }
+        });
+        head(ui, "SHOW FIRST");
+        ui.horizontal_wrapped(|ui| {
+            for (v, t) in [(false, "Symbol"), (true, "Name")] {
+                if chip(ui, &pal, t, w.by_name == v).clicked() {
+                    w.by_name = v;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.checkbox(&mut s.phone_table, "Table with columns");
+        if s.phone_table {
+            let w = &mut s.watch;
+            for (on, n) in [(&mut w.last, "Last"), (&mut w.change, "Change"), (&mut w.percent, "Change %"), (&mut w.volume, "Volume"), (&mut w.extended, "Extended hours"), (&mut w.logo, "Logo")] {
+                ui.checkbox(on, n);
+            }
+        }
+        keep
+    }
+
+    /// Everything that can be done with a row of the list. Opens with a long press.
+    pub(crate) fn asset_ui(&mut self, ui: &mut Ui, symbol: &str) -> bool {
+        let pal = self.pal;
+        let red = self.change_color(-1.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let Some(i) = self.store.lists[self.store.list].items.iter().position(|s| s.symbol == symbol) else { return false };
+        let s = self.store.lists[self.store.list].items[i].clone();
+        if symbol.starts_with(SECTION) {
+            if touch::row(ui, ic::PENCIL_SIMPLE, "Rename section", pal.text) {
+                self.ask_name(NameFor::Section(i, false), &symbol[SECTION.len()..]);
+                return false;
+            }
+            if touch::row(ui, ic::TRASH, "Remove section, keep its assets", red) {
+                self.store.lists[self.store.list].items.remove(i);
+                return false;
+            }
+            return true;
+        }
+        if touch::row(ui, ic::CHART_LINE_UP, "Open chart", pal.text) {
+            self.open_chart(s);
+            return false;
+        }
+        if touch::row(ui, ic::BELL, "Add price alert", pal.text) {
+            let text = self.quotes.get(symbol).map_or(String::new(), |q| plain(symbol, q.price));
+            self.dialog = Some(Dialog::Alert { sym: s, text });
+            return false;
+        }
+        if touch::row(ui, ic::PLUS_CIRCLE, "Add symbol below", pal.text) {
+            self.open_search(Pick::Watch, String::new());
+            self.add_after = Some(symbol.into());
+            return false;
+        }
+        if touch::row(ui, ic::ROWS_PLUS_TOP, "Add section above", pal.text) {
+            self.ask_name(NameFor::Section(i, true), "");
+            return false;
+        }
+        ui.add_space(8.0);
+        let w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let now = self.store.flags.get(symbol).copied();
+            for k in 0..FLAGS.len() as u8 {
+                let (r, resp) = ui.allocate_exact_size(vec2(w / FLAGS.len() as f32, 46.0), Sense::click());
+                let c = flag_color(k).unwrap_or(pal.text);
+                ui.painter().circle_filled(r.center(), 14.0, c);
+                if now == Some(k) {
+                    ui.painter().circle_stroke(r.center(), 18.0, Stroke::new(2.0_f32, c));
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::CHECK, f(15.0), Color32::WHITE);
+                }
+                let name = FLAGS[k as usize].0;
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{name} flag")));
+                if resp.clicked() {
+                    // The same colour again takes the flag away.
+                    if now == Some(k) {
+                        self.store.flags.remove(symbol);
+                    } else {
+                        self.store.flags.insert(symbol.into(), k);
+                    }
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if self.store.settings.watch.sort.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("The list is sorted, so rows cannot be moved.").size(13.0).color(pal.muted));
+                if ui.add(egui::Button::new(RichText::new("My order").color(pal.accent)).frame(false)).clicked() {
+                    self.store.settings.watch.sort = None;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (to, icon, name) in [(To::Top, ic::ARROW_LINE_UP, "To top"), (To::Up, ic::ARROW_UP, "Up"), (To::Down, ic::ARROW_DOWN, "Down"), (To::Bottom, ic::ARROW_LINE_DOWN, "To bottom")] {
+                    let can = self.way(i, to).is_some();
+                    let (r, resp) = ui.allocate_exact_size(vec2((w - 18.0) / 4.0, 58.0), Sense::click());
+                    let c = if can { pal.text } else { pal.muted.gamma_multiply(0.45) };
+                    ui.painter().rect_filled(r, 12.0, if resp.is_pointer_button_down_on() && can { pal.accent.gamma_multiply(0.3) } else { pal.raised });
+                    ui.painter().text(pos2(r.center().x, r.top() + 21.0), Align2::CENTER_CENTER, icon, f(20.0), c);
+                    ui.painter().text(pos2(r.center().x, r.top() + 44.0), Align2::CENTER_CENTER, name, f(12.0), c);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can, name));
+                    if resp.clicked() && can {
+                        self.go_to(i, to);
+                        // The next buttons would still count with the old place.
+                        break;
+                    }
+                }
+            });
+        }
+        ui.add_space(4.0);
+        if touch::row(ui, ic::TRASH, "Remove from list", red) {
+            let until = ui.input(|x| x.time) + 6.0;
+            let list = &mut self.store.lists[self.store.list];
+            // It may have moved just now.
+            if let Some(i) = list.items.iter().position(|x| x.symbol == symbol) {
+                self.undo = Some((until, list.name.clone(), i, list.items.remove(i)));
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Prices of a symbol at which a bell rings: the chart, the drawing and the price.
+    fn bells(&self, symbol: &str) -> Vec<(usize, u64, f64)> {
+        let all = self.store.work.charts.iter().enumerate();
+        all.flat_map(|(k, c)| c.drawings.get(symbol).into_iter().flatten().filter(|d| d.alert && d.tool == Tool::HLine).map(move |d| (k, d.id, d.pts[0].1))).collect()
+    }
+
+    /// An alert is a horizontal line with its bell on, like one drawn on the chart.
+    pub(crate) fn alert_ui(&mut self, ui: &mut Ui, sym: &SymbolRef, text: &mut String) -> bool {
+        let pal = self.pal;
+        let s = sym.symbol.as_str();
+        let now = self.quotes.get(s).map(|q| q.price);
+        for (k, id, level) in self.bells(s) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}  {}", ic::BELL_RINGING, fmt_price(s, level))).color(pal.accent));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, ic::TRASH, 20.0, "Remove this alert", false).clicked() {
+                        if let Some(l) = self.store.work.charts[k].drawings.get_mut(s) {
+                            l.retain(|d| d.id != id);
+                        }
+                    }
+                });
+            });
+        }
+        ui.label(RichText::new(now.map_or("Ring when the price reaches".into(), |p| format!("Ring when the price reaches (now {})", fmt_price(s, p)))).color(pal.muted));
+        ui.add(egui::TextEdit::singleline(text).hint_text("Price").font(f(20.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 12.0)));
+        if let Some(p) = now {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let w = (ui.available_width() - 30.0) / 6.0;
+                for d in [-10.0, -5.0, -2.0, 2.0, 5.0, 10.0] {
+                    let t = RichText::new(format!("{d:+}%")).size(13.5).color(self.change_color(d));
+                    let b = egui::Button::new(t).corner_radius(10);
+                    ui.spacing_mut().button_padding.x = 2.0;
+                    if ui.add_sized([w, 42.0], b).clicked() {
+                        *text = plain(s, p * (1.0 + d / 100.0));
+                    }
+                }
+            });
+        }
+        ui.label(RichText::new("Rings once, while HChart is open. The price also shows as a line on the chart.").size(12.5).color(pal.muted));
+        let level = price_in(text);
+        let b = egui::Button::new(RichText::new("Set alert").size(16.0).color(pal.on_accent)).fill(pal.accent).corner_radius(12);
+        let done = ui.add_enabled_ui(level.is_some(), |ui| ui.add_sized([ui.available_width(), 48.0], b).clicked()).inner;
+        let Some(level) = level.filter(|_| done) else { return true };
+        let look = self.store.settings.look.clone();
+        let c = self.chart();
+        let id = c.take_id();
+        let line = Drawing { id, alert: true, ..Drawing::new(Tool::HLine, look, (crate::data::now() as f64, level)) };
+        c.drawings.entry(s.into()).or_default().push(line);
+        let ctx = ui.ctx().clone();
+        self.toast(&ctx, format!("Alert set: {} at {}", sym.name, fmt_price(s, level)), 4.0);
+        false
     }
 
     /// A row with room for a finger.
@@ -227,10 +443,8 @@ impl App {
             ui.painter().rect_filled(r, 10.0, pal.raised);
         }
         let b = Rect::from_center_size(pos2(r.left() + 24.0, r.center().y), vec2(36.0, 36.0));
-        match self.coin_id(&s.symbol).and_then(|id| self.logo(ui.ctx(), id)) {
-            Some(t) => logo(ui, b, &t),
-            None => badge(ui.painter(), b, &s.symbol),
-        }
+        self.face(ui, b, &s.symbol);
+        self.flag_mark(ui, r, &s.symbol);
         let q = self.quotes.get(&s.symbol).cloned();
         let state = crate::hours::status(&s.symbol, self.infos.get(&s.symbol), q.as_ref(), chrono::Utc::now().timestamp());
         let p = ui.painter();
@@ -295,7 +509,7 @@ impl App {
                 self.page = self.came_from;
             }
             let name = self.chart().sym.name.clone();
-            let room = ui.available_width() - if wide { 560.0 } else { 106.0 };
+            let room = ui.available_width() - if wide { 560.0 } else { 128.0 };
             let mut job = egui::text::LayoutJob::simple_singleline(name, f(17.0), pal.text);
             job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(80.0) - 22.0);
             let g = ui.painter().layout_job(job);
@@ -367,7 +581,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new(t).size(11.0).color(pal.muted));
         };
-        egui::ScrollArea::vertical().max_height(full.y * 0.72).show(ui, |ui| {
+        ui.scope(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             head(ui, "CHART");
             ui.horizontal_wrapped(|ui| {
@@ -672,5 +886,18 @@ impl App {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(&n.url));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices_can_be_typed_and_read_back() {
+        assert_eq!(plain("GC=F", 3646.7), "3646.70");
+        assert_eq!(price_in(&plain(TOTAL3, 597.83e9)), Some(597.83e9));
+        assert_eq!(price_in(" 1,234.5 "), Some(1234.5));
+        assert!(["", "0", "-5", "abc", "inf", "NaN"].iter().all(|t| price_in(t).is_none()));
     }
 }

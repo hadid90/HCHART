@@ -35,6 +35,9 @@ public class ListWidget extends AppWidgetProvider {
     /** These take a JSON list of symbols; see widget.rs. */
     static native String describe(String symbols);
 
+    /** The rows for a list's items, with headings; `mode` is a place in WidgetSetup.GROUPS. */
+    static native String arrange(String items, int mode);
+
     private static native String quotes(String symbols);
 
     private static native boolean logos(String symbols, String folder);
@@ -126,7 +129,7 @@ public class ListWidget extends AppWidgetProvider {
         SharedPreferences.Editor e = prefs(c).edit();
         for (int id : ids) {
             c.getSystemService(AlarmManager.class).cancel(refresh(c, id));
-            for (String k : new String[] {"list", "place", "every", "look", "see", "at"}) {
+            for (String k : new String[] {"list", "place", "every", "look", "see", "group", "at"}) {
                 e.remove(k + id);
             }
         }

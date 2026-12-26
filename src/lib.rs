@@ -16,6 +16,7 @@ pub mod phone;
 pub mod platform;
 pub mod store;
 pub mod theme;
+pub mod touch;
 #[cfg(feature = "uitest")]
 pub mod uitest;
 pub mod view;

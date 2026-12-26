@@ -44,7 +44,8 @@ A newer HChart always opens files and backups from older versions. The first tim
 - **Saved charts** keep the layout, indicators and drawings. They are tabs at the top of the window, and changes save themselves (switch off **Autosave** in the chart menu if you do not want that).
 - **Panels**: the arrow on the watchlist and on the market panel folds it away. A strip stays at the edge to bring it back.
 - **On a phone** the app starts with your lists. Tap an asset for its chart. The market page has tabs for news, coins, stocks and the calendar.
-- **Android widget**: one of your lists with prices on the home screen. Choose the list, how often it updates (1 minute to 1 hour, or only by hand), dark or light, and how see-through it is. Add it in **Settings** or from the widgets of your home screen. Tap a row to open its chart.
+- **Hold an asset** in a phone's list to open its chart, add a price alert, add a symbol below or a section above it, give it a color flag, move it, or remove it. Hold a list's name for the options of the list. Lists are grouped by asset type (crypto, stocks, commodities and so on) until you add sections of your own.
+- **Android widget**: one of your lists with prices on the home screen. Choose the list, how often it updates (1 minute to 1 hour, or only by hand), dark or light, how see-through it is, and how it is grouped (by asset type, by your own sections, or not at all). Add it in **Settings** or from the widgets of your home screen. Tap a row to open its chart.
 - **Themes**: light, dark or system, with a choice of colors or the Windows accent color.
 - **Glass window** (Windows 11): the colors behind the window shine through. Set how much, or switch it off, in Settings. The pin in the title bar keeps the window on top of others.
 
@@ -123,6 +124,7 @@ For each new version, raise the number in `Cargo.toml` and run `cargo test -- --
 | --- | --- |
 | `src/app.rs` | Main window, saved charts, dialogs |
 | `src/phone.rs` | The pages of a phone |
+| `src/touch.rs` | Pages, sheets and rows made for fingers |
 | `src/multi.rs` | Several chart windows: swapping, selecting, loading drawings |
 | `src/widget.rs` | Prices for the Android widget |
 | `src/watch.rs`, `src/market.rs` | Watchlist, market overview |

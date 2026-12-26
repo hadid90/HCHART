@@ -5,6 +5,7 @@ use crate::drawings::{Look, Note};
 use crate::model::*;
 use crate::theme::{Accent, Mode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -85,6 +86,9 @@ pub struct Watchlist {
 
 pub const SECTION: &str = "###";
 
+pub const FLAGS: [(&str, [u8; 3]); 7] =
+    [("Red", [247, 82, 95]), ("Blue", [41, 98, 255]), ("Green", [102, 187, 106]), ("Yellow", [251, 192, 45]), ("Purple", [171, 71, 188]), ("Cyan", [0, 200, 220]), ("Pink", [244, 143, 177])];
+
 /// What version 2 added to the first watchlist.
 fn added_in_2() -> [SymbolRef; 2] {
     [SymbolRef::new(TOTAL3, TOTAL3_NAME), SymbolRef::new("XAUG-USD", "Gold per gram in US dollars")]
@@ -98,11 +102,12 @@ pub enum Group {
     Kind,
     Sector,
     Exchange,
+    Flag,
 }
 
 impl Group {
-    pub const ALL: [(Group, &'static str); 6] =
-        [(Group::None, "No group"), (Group::Sections, "Custom sections"), (Group::Currency, "Currency"), (Group::Kind, "Symbol type"), (Group::Sector, "Sector"), (Group::Exchange, "Exchange")];
+    pub const ALL: [(Group, &'static str); 7] =
+        [(Group::None, "No group"), (Group::Sections, "Custom sections"), (Group::Currency, "Currency"), (Group::Kind, "Symbol type"), (Group::Sector, "Sector"), (Group::Exchange, "Exchange"), (Group::Flag, "Color flag")];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +166,10 @@ impl Default for MarketView {
 }
 
 impl Watchlist {
+    pub fn has_sections(&self) -> bool {
+        self.items.iter().any(|i| i.symbol.starts_with(SECTION))
+    }
+
     pub fn standard() -> Self {
         Self {
             name: "Main".into(),
@@ -208,6 +217,8 @@ pub struct Settings {
     pub autosave: bool,
     /// The watchlist of a phone as a table; it has its own rows otherwise.
     pub phone_table: bool,
+    /// How a phone groups its lists. Without a choice: by asset type, or by the sections of a list that has some.
+    pub phone_group: Option<Group>,
 }
 
 impl Default for Settings {
@@ -234,6 +245,7 @@ impl Default for Settings {
             maximized: true,
             autosave: true,
             phone_table: false,
+            phone_group: None,
         }
     }
 }
@@ -252,6 +264,8 @@ pub struct Store {
     pub saved: Vec<Saved>,
     /// Name of the saved chart that is open, if any.
     pub open: Option<String>,
+    /// Colour flags of symbols: places in `FLAGS`.
+    pub flags: BTreeMap<String, u8>,
 }
 
 impl Default for Store {
@@ -265,6 +279,7 @@ impl Default for Store {
             work: Workspace { layout: Layout::One, charts: vec![ChartState::new(SymbolRef::new("GC=F", "Gold"))], active: 0 },
             saved: vec![],
             open: None,
+            flags: BTreeMap::new(),
         }
     }
 }
@@ -384,6 +399,7 @@ impl Store {
         }
         self.version = VERSION;
         self.app = APP.into();
+        self.flags.retain(|_, f| (*f as usize) < FLAGS.len());
         self.list = self.list.min(self.lists.len() - 1);
         self.work.repair();
         for s in &mut self.saved {

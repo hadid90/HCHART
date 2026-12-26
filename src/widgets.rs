@@ -1,15 +1,17 @@
 //! Small shared controls.
 use crate::drawings::{rgba, Drawing, Tool};
 use crate::theme::Palette;
+use crate::touch::{self, touch};
 use eframe::egui::{self, pos2, vec2, Color32, Id, Popup, PopupCloseBehavior, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
 
 pub fn icon_button(ui: &mut Ui, icon: &str, size: f32, tip: &str, on: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(size + 6.0, size + 6.0), Sense::click());
+    let side = if touch() { (size + 12.0).max(36.0) } else { size + 6.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     let v = ui.visuals();
     if on {
         ui.painter().rect_filled(r, 4.0, v.selection.bg_fill);
-    } else if resp.hovered() {
+    } else if resp.hovered() && (!touch() || resp.is_pointer_button_down_on()) {
         ui.painter().rect_filled(r, 4.0, v.faint_bg_color);
     }
     let col = if on {
@@ -33,19 +35,20 @@ const PRESETS: [[u8; 3]; 24] = [
 
 /// A swatch that opens preset colours, a full picker and opacity. Returns true when changed.
 pub fn color_button(ui: &mut Ui, id: Id, c: &mut [u8; 4]) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(if touch() { vec2(44.0, 34.0) } else { vec2(22.0, 18.0) }, Sense::click());
     let q = r.shrink2(vec2(1.0, 1.0));
     egui::color_picker::show_color_at(ui.painter(), rgba(*c), q);
     let edge = if resp.hovered() { ui.visuals().selection.bg_fill } else { ui.visuals().window_stroke.color };
     ui.painter().rect_stroke(q, 3.0, Stroke::new(1.0_f32, edge), egui::StrokeKind::Outside);
     let resp = resp.on_hover_text("Color");
     let mut changed = false;
-    Popup::from_toggle_button_response(&resp).id(id.with("pop")).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    let side = if touch() { 38.0 } else { 21.0 };
+    let pick = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for row in PRESETS.chunks(8) {
             ui.horizontal(|ui| {
                 for p in row {
-                    let (r, resp) = ui.allocate_exact_size(vec2(21.0, 21.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
                     ui.painter().rect_filled(r, 4.0, Color32::from_rgb(p[0], p[1], p[2]));
                     let s = if c[..3] == p[..] || resp.hovered() {
                         Stroke::new(2.0_f32, ui.visuals().selection.bg_fill)
@@ -76,21 +79,29 @@ pub fn color_button(ui: &mut Ui, id: Id, c: &mut [u8; 4]) -> bool {
                 changed = true;
             }
         });
-    });
+    };
+    if touch() {
+        touch::menu(&resp, "Color", true, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), pick);
+        });
+    } else {
+        Popup::from_toggle_button_response(&resp).id(id.with("pop")).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(pick);
+    }
     changed
 }
 
 /// A menu of line samples. `draw` paints one sample.
 fn sample_menu<T: PartialEq + Copy>(ui: &mut Ui, tip: &str, value: &mut T, all: &[T], draw: impl Fn(&egui::Painter, egui::Rect, T, Color32)) {
-    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(if touch() { vec2(48.0, 36.0) } else { vec2(34.0, 22.0) }, Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 4.0, ui.visuals().faint_bg_color);
     }
     draw(ui.painter(), r.shrink2(vec2(6.0, 0.0)), *value, ui.visuals().text_color());
     let resp = resp.on_hover_text(tip);
-    Popup::menu(&resp).show(|ui| {
+    touch::menu(&resp, tip, false, |ui| {
         for v in all {
-            let (r, resp) = ui.allocate_exact_size(vec2(90.0, 22.0), Sense::click());
+            let size = if touch() { vec2(ui.available_width(), 44.0) } else { vec2(90.0, 22.0) };
+            let (r, resp) = ui.allocate_exact_size(size, Sense::click());
             let on = v == value;
             if on || resp.hovered() {
                 ui.painter().rect_filled(r, 4.0, if on { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color });
@@ -118,7 +129,13 @@ pub enum BarAction {
 
 fn note_bar(ui: &mut Ui, d: &mut Drawing) {
     let n = &mut d.note;
-    ui.add(egui::DragValue::new(&mut n.size).range(8.0..=120.0).speed(0.3).max_decimals(0)).on_hover_text("Size: drag, or click and type");
+    if touch() {
+        let mut size = n.size as f64;
+        touch::number(ui, &mut size, 8.0..=120.0, 2.0);
+        n.size = size as f32;
+    } else {
+        ui.add(egui::DragValue::new(&mut n.size).range(8.0..=120.0).speed(0.3).max_decimals(0)).on_hover_text("Size: drag, or click and type");
+    }
     for (on, icon, tip) in [(&mut n.bold, ic::TEXT_B, "Bold"), (&mut n.italic, ic::TEXT_ITALIC, "Italic"), (&mut n.underline, ic::TEXT_UNDERLINE, "Underline"), (&mut n.strike, ic::TEXT_STRIKETHROUGH, "Strikethrough")] {
         if icon_button(ui, icon, 16.0, tip, *on).clicked() {
             *on = !*on;
@@ -144,11 +161,13 @@ pub fn look_bar(ui: &mut Ui, pal: &Palette, d: &mut Drawing, editing: bool) -> O
     let mut act = None;
     let frame = egui::Frame::new().fill(pal.solid).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 5));
     frame.show(ui, |ui| {
-        // One row where it fits; phones get two.
+        // One row where it fits. Phones leave out the name for that.
         ui.set_max_width((ui.ctx().content_rect().width() - 40.0).min(600.0));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new(d.tool.name()).size(12.0).color(pal.muted));
+            if !touch() {
+                ui.label(RichText::new(d.tool.name()).size(12.0).color(pal.muted));
+            }
             color_button(ui, Id::new("look-color"), &mut d.look.color);
             if d.tool == Tool::Text {
                 note_bar(ui, d);
