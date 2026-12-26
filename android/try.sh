@@ -21,6 +21,8 @@ say() {
   words=$(grep -oE ' text="[^"]+"' "shots/$1.xml" | sed 's/^ text="//; s/"$//' | tr '\n' '|')
   echo "::notice title=$1::${words:-nothing, $(tr '\n' ' ' < shots/dump.txt)}"
 }
+# Taps something measured from the top, for a status bar of 63 pixels. Emulators differ in that.
+top() { tap "$1" $(($2 + DOWN)) "${3:-2}"; }
 tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
 adb root
 adb wait-for-device
@@ -33,6 +35,9 @@ for _ in $(seq 18); do
   [ "$load" -lt 4 ] && break
   sleep 10
 done
+BAR=$(adb shell dumpsys window | grep -oE 'type=statusBars[^]]*\]\[[0-9]+,[0-9]+\]' | head -1 | grep -oE '[0-9]+\]$' | tr -d ']')
+DOWN=$((${BAR:-128} - 63))
+echo "::notice title=status bar::$BAR"
 adb logcat -c
 adb shell am start -W -n $APP/.MainActivity
 for _ in $(seq 15); do
@@ -44,11 +49,11 @@ adb shell debuggerd -b "$PID" > shots/threads.txt
 adb shell top -b -n 1 -m 12 > shots/top.txt
 sleep 10
 shot 1-lists
-hold 400 726        # Ethereum, the second asset under Crypto
+hold 400 $((682 + DOWN))        # Ethereum, the second asset under Crypto
 shot 1-hold
 adb shell input keyevent KEYCODE_BACK
 sleep 1
-tap 880 197 4       # add an asset, with the keyboard up
+top 880 141 4       # add an asset, with the keyboard up
 adb shell input text "rate"
 sleep 5
 shot 1-search
@@ -57,35 +62,35 @@ sleep 1
 adb shell input keyevent KEYCODE_BACK
 sleep 2
 shot 1-lists-again
-tap 400 726 8       # Ethereum
+top 400 682 8       # Ethereum
 shot 1-chart
-tap 800 130         # drawing tools
-tap 82 487          # trend line
+top 800 130         # drawing tools
+top 82 487          # trend line
 adb shell input swipe 400 1300 800 900 600
 sleep 1
-tap 82 826          # horizontal line
+top 82 826          # horizontal line
 tap 700 1800 1
 shot 2-drawing
-tap 82 1502         # text
+top 82 1502         # text
 tap 500 700 2
 adb shell input text "Hello"
 sleep 1
 shot 2-text
 tap 800 1000 2
 shot 2-text-done
-tap 82 1615 1       # measure
+top 82 1615 1       # measure
 adb shell input swipe 400 1300 800 900 600
 sleep 1
 shot 2-measure
 tap 500 1700 1
-tap 905 130 2       # indicators
+top 905 130 2       # indicators
 shot 3-indicators
-tap 400 250 4       # the first one
-tap 200 410 3       # its name on the chart
+top 400 271 4       # the first one
+top 200 410 3       # its name on the chart
 shot 3-indicator
 adb shell input keyevent KEYCODE_BACK
 sleep 1
-tap 1010 130 2      # everything else
+top 1010 130 2      # everything else
 shot 3-more
 adb shell input keyevent KEYCODE_BACK
 sleep 1
@@ -94,7 +99,7 @@ shot 4-market
 adb shell input swipe 500 1900 500 500 300
 sleep 2
 shot 4-market-more
-tap 342 222 3       # news
+top 342 222 3       # news
 shot 4-news
 adb shell input keyevent KEYCODE_BACK
 sleep 1
@@ -119,7 +124,7 @@ adb shell input swipe 500 1500 500 700 300
 sleep 2
 shot 5-settings-more
 for try in 1 2 3; do
-  tap 278 1186 6    # add the widget
+  top 278 $((1207 + (try - 1) * 30 * (try * 2 - 5))) 6    # add the widget
   shot 6-pin
   say "pin-$try"
   grep -qiE 'text="Add (automatically|to home screen)"' "shots/pin-$try.xml" && break
