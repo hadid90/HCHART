@@ -1,32 +1,28 @@
-"""Prints small copies of the pictures of a run as GitHub notes, up to four side by side in each."""
+"""Prints small copies of some pictures of a run as GitHub notes. A step can have ten notes of 4096
+letters each, so one call makes one sheet of at most ten pieces. Usage: notes.py NAME..."""
 import base64
-import glob
 import io
+import os
 import sys
 
 from PIL import Image
 
-files = sorted(f for f in glob.glob(sys.argv[1] + "/*.png") if "sideways" not in f)
-step = max(4, -(-len(files) // 10))
-for at in range(0, len(files), step):
-    part = files[at : at + step]
-    tiles = []
-    for f in part:
-        try:
-            i = Image.open(f).convert("RGB")
-            tiles.append(i.resize((300, i.height * 300 // i.width)))
-        except OSError:
-            continue
-    if not tiles:
-        continue
-    sheet = Image.new("RGB", (310 * len(tiles), max(t.height for t in tiles)))
+tiles = []
+for name in sys.argv[1:]:
+    try:
+        i = Image.open(f"shots/{name}.png").convert("RGB")
+        tiles.append(i.resize((260, i.height * 260 // i.width)))
+    except OSError:
+        print(name, "is missing")
+if tiles:
+    sheet = Image.new("RGB", (sum(t.width + 10 for t in tiles), max(t.height for t in tiles)))
     for k, t in enumerate(tiles):
-        sheet.paste(t, (310 * k, 0))
-    for quality in (45, 30, 18, 8):
+        sheet.paste(t, (270 * k, 0))
+    for quality in (60, 45, 30, 20, 10, 4):
         out = io.BytesIO()
         sheet.save(out, "WEBP", quality=quality)
         text = base64.b64encode(out.getvalue()).decode()
-        if len(text) < 60000:
+        if len(text) <= 40000:
             break
-    names = " ".join(f.split("/")[-1][:-4] for f in part)
-    print(f"::notice title=picture {names}::{text}")
+    for k in range(0, len(text), 4000):
+        print(f"::notice title=picture {sys.argv[1]} {k // 4000}::{text[k:k + 4000]}")

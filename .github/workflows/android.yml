@@ -72,7 +72,13 @@ jobs:
         if: always()
         run: |
           python3 -m venv /tmp/v && /tmp/v/bin/pip -q install pillow
-          /tmp/v/bin/python android/notes.py shots
+          /tmp/v/bin/python android/notes.py 5-settings 5-settings-more 6-pin
+      - if: always()
+        run: /tmp/v/bin/python android/notes.py 1-lists 1-hold 1-search 2-drawing
+      - if: always()
+        run: /tmp/v/bin/python android/notes.py 2-text-done 3-indicators 3-indicator 3-more
+      - if: always()
+        run: /tmp/v/bin/python android/notes.py 6-widget 6-setup 6-widget-stocks 6-widget-types
       - uses: actions/upload-artifact@v4
         if: always()
         with:
