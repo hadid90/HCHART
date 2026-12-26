@@ -153,18 +153,12 @@ impl App {
     fn group_of(&self, symbol: &str) -> String {
         let info = self.infos.get(symbol);
         let own = |x: &str| Some(x.to_string());
-        if self.phone && self.grouping() == Group::Kind {
-            return asset_type(symbol, info.map_or("", |i| &i.kind)).into();
-        }
         let s = match self.grouping() {
             Group::Flag => self.store.flags.get(symbol).and_then(|f| FLAGS.get(*f as usize)).map(|f| f.0.to_string()),
             Group::Currency if symbol.starts_with(GRAM) => own(&symbol[GRAM.len()..]),
             Group::Currency if symbol == TOTAL3 => own("USD"),
             Group::Currency => info.map(|i| i.currency.clone()),
-            Group::Kind if symbol == BTC_DOM || symbol == TOTAL3 => own("Crypto"),
-            Group::Kind if symbol.starts_with(GRAM) => own("Futures"),
-            Group::Kind if symbol == FED => own("Economy"),
-            Group::Kind => info.map(|i| i.kind.clone()),
+            Group::Kind => own(asset_type(symbol, info.map_or("", |i| &i.kind))),
             Group::Exchange if symbol == BTC_DOM || symbol == TOTAL3 => own("CoinMarketCap"),
             Group::Exchange if symbol == FED => own("New York Fed"),
             Group::Exchange if symbol.starts_with(GRAM) => own("COMEX"),
@@ -210,7 +204,7 @@ impl App {
         if !matches!(by, Group::None | Group::Sections) {
             let known = |t: &str| match by {
                 Group::Flag => FLAGS.iter().position(|f| f.0 == t),
-                Group::Kind if self.phone => TYPES.iter().position(|x| *x == t),
+                Group::Kind => TYPES.iter().position(|x| *x == t),
                 _ => None,
             };
             groups.sort_by_key(|g| (g.title == "Other", known(&g.title), g.title.to_lowercase()));
@@ -272,7 +266,8 @@ impl App {
     /// has sections of its own already.
     pub(crate) fn arranged(&self) -> Option<Vec<SymbolRef>> {
         let list = &self.store.lists[self.store.list];
-        if !self.phone || list.has_sections() {
+        // On a computer, a list without groups keeps its order.
+        if list.has_sections() || (!self.phone && matches!(self.grouping(), Group::None | Group::Sections)) {
             return None;
         }
         let head = |p: &Part| (!p.title.is_empty()).then(|| SymbolRef::new(&format!("{SECTION}{}", p.title), &p.title));
@@ -407,8 +402,26 @@ impl App {
                 self.dialog = Some(Dialog::Asset(list.items[i].symbol.clone()));
                 crate::platform::buzz();
             }
-            Some(WatchAct::Remove(i)) => {
+            Some(WatchAct::Remove(i)) if list.items[i].symbol.starts_with(SECTION) => {
                 list.items.remove(i);
+            }
+            Some(WatchAct::Remove(i)) => self.take_out(i, ui.input(|x| x.time)),
+            Some(WatchAct::Alert(i)) => {
+                let s = list.items[i].clone();
+                self.ask_alert(s);
+            }
+            Some(WatchAct::Below(i)) => {
+                let s = list.items[i].symbol.clone();
+                self.open_search(Pick::Watch, String::new());
+                self.add_after = Some(s);
+            }
+            Some(WatchAct::Go(i, to)) => self.go_to(i, to),
+            Some(WatchAct::Flag(i, f)) => {
+                let s = list.items[i].symbol.clone();
+                match f {
+                    Some(f) => self.store.flags.insert(s, f),
+                    None => self.store.flags.remove(&s),
+                };
             }
             Some(WatchAct::Fold(k)) => match list.closed.iter().position(|c| *c == k) {
                 Some(i) => {
@@ -426,6 +439,17 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// Take a symbol off the open list, with a few seconds to undo it.
+    pub(crate) fn take_out(&mut self, i: usize, now: f64) {
+        let list = &mut self.store.lists[self.store.list];
+        self.undo = Some((now + 6.0, list.name.clone(), i, list.items.remove(i)));
+    }
+
+    pub(crate) fn ask_alert(&mut self, sym: SymbolRef) {
+        let text = self.quotes.get(&sym.symbol).map_or(String::new(), |q| crate::phone::plain(&sym.symbol, q.price));
+        self.dialog = Some(Dialog::Alert { sym, text });
     }
 
     fn watch_header(&mut self, ui: &mut Ui) {
@@ -602,9 +626,7 @@ impl App {
             };
             ui.painter().circle_filled(pos2(r.left() + 3.5, r.center().y), if current { 0.0 } else { 2.0 }, c);
         }
-        if touch() {
-            self.flag_mark(ui, r, &s.symbol);
-        }
+        self.flag_mark(ui, r, &s.symbol);
         let when = state.map_or(String::new(), |s| format!("\n{}", s.text));
         let resp = resp.on_hover_text(if s.name.is_empty() { s.symbol.clone() } else { format!("{}\n{}", s.name, s.symbol) } + &when);
         if over {
@@ -645,20 +667,43 @@ impl App {
             }
             return;
         }
-        let n = self.store.lists[self.store.list].items.len();
-        let own = self.own_order();
-        let sections = self.store.settings.watch.group == Group::Sections;
         resp.context_menu(|ui| {
-            if ui.add_enabled(own && i > 0, egui::Button::new("Move up")).clicked() {
-                *act = Some(WatchAct::Move(i, i - 1));
+            ui.set_min_width(190.0);
+            let mut item = |ui: &mut Ui, on: bool, icon: &str, text: &str, what: WatchAct| {
+                if ui.add_enabled(on, egui::Button::new(format!("{icon}  {text}"))).clicked() {
+                    *act = Some(what);
+                }
+            };
+            item(ui, true, ic::CHART_LINE_UP, "Open chart", WatchAct::Open(i));
+            item(ui, true, ic::BELL, "Add price alert...", WatchAct::Alert(i));
+            item(ui, true, ic::PLUS_CIRCLE, "Add symbol below...", WatchAct::Below(i));
+            item(ui, true, ic::ROWS_PLUS_TOP, "Add section above...", WatchAct::Section(i, true));
+            ui.separator();
+            for (to, icon, text) in [(To::Top, ic::ARROW_LINE_UP, "Move to top"), (To::Up, ic::ARROW_UP, "Move up"), (To::Down, ic::ARROW_DOWN, "Move down"), (To::Bottom, ic::ARROW_LINE_DOWN, "Move to bottom")] {
+                item(ui, self.way(i, to).is_some(), icon, text, WatchAct::Go(i, to));
             }
-            if ui.add_enabled(own && i + 1 < n, egui::Button::new("Move down")).clicked() {
-                *act = Some(WatchAct::Move(i, i + 2));
-            }
-            if ui.add_enabled(sections, egui::Button::new("Add section above...")).clicked() {
-                *act = Some(WatchAct::Section(i, true));
-            }
-            if ui.button("Remove").clicked() {
+            ui.separator();
+            let symbol = &self.store.lists[self.store.list].items[i].symbol;
+            let now = self.store.flags.get(symbol).copied();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (k, (name, _)) in FLAGS.iter().enumerate() {
+                    let k = k as u8;
+                    let (r, resp) = ui.allocate_exact_size(vec2(25.0, 26.0), Sense::click());
+                    let c = flag_color(k).unwrap_or(self.pal.text);
+                    ui.painter().circle_filled(r.center(), if resp.hovered() { 9.0 } else { 8.0 }, c);
+                    if now == Some(k) {
+                        ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(1.5_f32, c));
+                    }
+                    // The same colour again takes the flag away.
+                    if resp.on_hover_text(if now == Some(k) { "Remove the flag".into() } else { format!("{name} flag") }).clicked() {
+                        *act = Some(WatchAct::Flag(i, (now != Some(k)).then_some(k)));
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button(format!("{}  Remove", ic::TRASH)).clicked() {
                 *act = Some(WatchAct::Remove(i));
             }
         });
@@ -672,6 +717,12 @@ pub(crate) enum WatchAct {
     /// Put a row in front of another one.
     Move(usize, usize),
     Remove(usize),
+    Alert(usize),
+    /// Add a symbol after this row.
+    Below(usize),
+    Go(usize, To),
+    /// Give a row a colour flag, or none.
+    Flag(usize, Option<u8>),
     Fold(String),
     /// Name a section: at this place, and whether it is a new one.
     Section(usize, bool),

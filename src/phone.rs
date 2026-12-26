@@ -40,7 +40,7 @@ fn f(size: f32) -> FontId {
 }
 
 /// A price as text that can be edited and read back.
-fn plain(symbol: &str, p: f64) -> String {
+pub(crate) fn plain(symbol: &str, p: f64) -> String {
     fmt_price(symbol, p).replace(',', "")
 }
 
@@ -301,8 +301,7 @@ impl App {
             return false;
         }
         if touch::row(ui, ic::BELL, "Add price alert", pal.text) {
-            let text = self.quotes.get(symbol).map_or(String::new(), |q| plain(symbol, q.price));
-            self.dialog = Some(Dialog::Alert { sym: s, text });
+            self.ask_alert(s);
             return false;
         }
         if touch::row(ui, ic::PLUS_CIRCLE, "Add symbol below", pal.text) {
@@ -368,11 +367,9 @@ impl App {
         }
         ui.add_space(4.0);
         if touch::row(ui, ic::TRASH, "Remove from list", red) {
-            let until = ui.input(|x| x.time) + 6.0;
-            let list = &mut self.store.lists[self.store.list];
             // It may have moved just now.
-            if let Some(i) = list.items.iter().position(|x| x.symbol == symbol) {
-                self.undo = Some((until, list.name.clone(), i, list.items.remove(i)));
+            if let Some(i) = self.store.lists[self.store.list].items.iter().position(|x| x.symbol == symbol) {
+                self.take_out(i, ui.input(|x| x.time));
             }
             return false;
         }

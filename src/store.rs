@@ -107,7 +107,7 @@ pub enum Group {
 
 impl Group {
     pub const ALL: [(Group, &'static str); 7] =
-        [(Group::None, "No group"), (Group::Sections, "Custom sections"), (Group::Currency, "Currency"), (Group::Kind, "Symbol type"), (Group::Sector, "Sector"), (Group::Exchange, "Exchange"), (Group::Flag, "Color flag")];
+        [(Group::None, "No group"), (Group::Sections, "Custom sections"), (Group::Currency, "Currency"), (Group::Kind, "Asset type"), (Group::Sector, "Sector"), (Group::Exchange, "Exchange"), (Group::Flag, "Color flag")];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
