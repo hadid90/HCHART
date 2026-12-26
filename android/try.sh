@@ -15,10 +15,11 @@ tap_text() {
 hold() { adb shell input swipe "$1" "$2" "$1" "$2" 900; sleep 2; }
 # Puts the words on the screen into the public notes of the run.
 say() {
-  adb shell uiautomator dump /sdcard/ui.xml > /dev/null
+  adb shell rm -f /sdcard/ui.xml
+  adb shell uiautomator dump /sdcard/ui.xml > shots/dump.txt 2>&1 || cat shots/dump.txt
   adb shell cat /sdcard/ui.xml > "shots/$1.xml"
   words=$(grep -oE ' text="[^"]+"' "shots/$1.xml" | sed 's/^ text="//; s/"$//' | tr '\n' '|')
-  echo "::notice title=$1::$words"
+  echo "::notice title=$1::${words:-nothing, $(tr '\n' ' ' < shots/dump.txt)}"
 }
 tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
 adb root
@@ -117,9 +118,15 @@ shot 5-settings
 adb shell input swipe 500 1500 500 700 300
 sleep 2
 shot 5-settings-more
-tap 278 1186 4      # add the widget
-shot 6-pin
+for try in 1 2 3; do
+  tap 278 1186 6    # add the widget
+  shot 6-pin
+  say "pin-$try"
+  grep -qiE 'text="Add (automatically|to home screen)"' "shots/pin-$try.xml" && break
+done
 tap_text "Add (automatically|to home screen)"
+sleep 3
+echo "::notice title=widgets::$(adb shell dumpsys appwidget | grep -iE 'hchart' | head -12 | tr -s ' ' | tr '\n' '|')"
 adb shell input keyevent KEYCODE_HOME
 sleep 12
 shot 6-widget
@@ -176,4 +183,4 @@ adb logcat -d > shots/log.txt
 grep -E "FATAL|panicked|AndroidRuntime: |RustStdoutStderr|backtrace" shots/log.txt | head -40 || true
 grep -q "NOT RUNNING" shots/pid.txt && exit 1
 grep "first frame" shots/log.txt
-grep -qi 'text="Crypto"' shots/widget.xml || { echo "::error::The widget has no groups"; exit 1; }
+grep -qi 'text="Crypto"' shots/widget.xml || { grep -iE "hchart|launcher" shots/log.txt | grep -E " [EW] " | tail -8 | cut -c1-300 | sed 's/^/::warning title=log::/'; echo "::error::The widget has no groups"; exit 1; }
