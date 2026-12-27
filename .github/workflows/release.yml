@@ -1,0 +1,25 @@
+# Publishes a release for a version tag. The files are made and signed on the author's computer and
+# arrive on the branch release-files: HChart.apk, HChart.exe and notes.md. Its commit message is the tag.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: release-files
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [ "$(git log -1 --format=%s)" = "$TAG" ] || { echo "::error::The files are not for $TAG"; exit 1; }
+          sha256sum HChart.apk HChart.exe
+          gh release create "$TAG" HChart.apk HChart.exe --verify-tag --title "HChart ${TAG#v}" --notes-file notes.md
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/release-files"
