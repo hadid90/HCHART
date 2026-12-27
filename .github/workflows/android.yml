@@ -41,6 +41,30 @@ jobs:
           path: |
             target/android/HChart-unsigned.apk
             target/android/apksigner.jar
+  # Artifacts need a GitHub sign-in to download. A branch does not, so the unsigned APK also goes
+  # to android-build, which only ever holds the latest one.
+  fetchable:
+    needs: build
+    if: github.ref == 'refs/heads/android-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: out
+      - name: Put the APK on the android-build branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          sha256sum HChart-unsigned.apk | tee -a "$GITHUB_STEP_SUMMARY"
+          git init -q -b android-build
+          git add HChart-unsigned.apk apksigner.jar
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "Unsigned APK of $GITHUB_SHA"
+          git push -f "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" android-build
   try:
     needs: build
     runs-on: ubuntu-latest
