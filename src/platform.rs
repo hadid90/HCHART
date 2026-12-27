@@ -73,6 +73,9 @@ mod imp {
     /// The short vibration of a long press.
     pub fn buzz() {}
 
+    /// Show or put away the on-screen keyboard.
+    pub fn keyboard(_on: bool) {}
+
     pub fn add_widget(_: Sender<Msg>, _: eframe::egui::Context) {}
 }
 
@@ -128,6 +131,10 @@ mod imp {
 
     pub fn buzz() {
         let _ = java(|env, a| env.call_method(a, "buzz", "()V", &[]).map(|_| ()));
+    }
+
+    pub fn keyboard(on: bool) {
+        let _ = java(|env, a| env.call_method(a, "keyboard", "(Z)V", &[JValue::Bool(on as u8)]).map(|_| ()));
     }
 
     pub fn add_widget(tx: Sender<Msg>, ctx: egui::Context) {

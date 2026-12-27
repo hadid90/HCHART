@@ -26,6 +26,50 @@ pub fn begin(ctx: &egui::Context, on: bool, room: Rect, pal: Palette) {
     }
 }
 
+/// What is known about the on-screen keyboard.
+#[derive(Clone, Copy, Default)]
+struct Keys {
+    /// The text field in use, and when it last said so.
+    field: Option<(egui::output::IMEOutput, f64)>,
+    tap: Option<(egui::Pos2, f64)>,
+    away: bool,
+}
+
+/// Keeps the on-screen keyboard in step with the text field in use. egui asks for it only once,
+/// when a field is entered, so a keyboard that went away would never come back. Here every tap in
+/// the field asks again, and a field that is missing for a moment does not put the keyboard away.
+/// Called at the end of a frame.
+pub fn keyboard(ctx: &egui::Context, show: impl Fn(bool)) {
+    let id = Id::new("keyboard");
+    let mut k: Keys = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    let (now, tap, focused) = ctx.input(|i| (i.time, i.pointer.any_click().then(|| i.pointer.interact_pos()).flatten(), i.focused));
+    if let Some(p) = tap {
+        k.tap = Some((p, now));
+    }
+    match (ctx.output(|o| o.ime), k.field) {
+        (Some(f), old) => {
+            // A tap can count a frame before the field takes it.
+            let tapped = k.tap.is_some_and(|(p, t)| now - t < 0.3 && f.rect.expand(14.0).contains(p));
+            if old.is_none() || tapped || (k.away && focused) {
+                k.tap = None;
+                show(true);
+            }
+            k.field = Some((f, now));
+        }
+        (None, Some((f, t))) if now - t < 0.25 => {
+            ctx.output_mut(|o| o.ime = Some(f));
+            ctx.request_repaint_after_secs(0.05);
+        }
+        (None, Some(_)) => {
+            k.field = None;
+            show(false);
+        }
+        (None, None) => {}
+    }
+    k.away = !focused;
+    ctx.data_mut(|d| d.insert_temp(id, k));
+}
+
 fn room(ctx: &egui::Context) -> Rect {
     ctx.data(|d| d.get_temp(Id::new("room"))).unwrap_or_else(|| ctx.content_rect())
 }
@@ -280,4 +324,50 @@ pub fn row(ui: &mut Ui, icon: &str, text: &str, color: Color32) -> bool {
     ui.painter().text(pos2(r.left() + 46.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(16.0), color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn the_keyboard_follows_the_text_field() {
+        let ctx = egui::Context::default();
+        let asked = RefCell::new(Vec::new());
+        let mut text = String::new();
+        // Time, tap, whether the field is there, whether the app is in front; what is asked for.
+        let mut frame = |time: f64, tap: bool, field: bool, front: bool, enter: bool| {
+            let at = pos2(40.0, 20.0);
+            let mut events = Vec::new();
+            for pressed in if tap { &[true, false][..] } else { &[] } {
+                events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: *pressed, modifiers: Default::default() });
+            }
+            let input = egui::RawInput { time: Some(time), events, focused: front, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0))), ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if field {
+                        let r = ui.add(egui::TextEdit::singleline(&mut text).id(Id::new("field")).margin(vec2(12.0, 12.0)));
+                        if enter {
+                            r.request_focus();
+                        }
+                    }
+                });
+                keyboard(ctx, |on| asked.borrow_mut().push(on));
+            });
+            (asked.take(), out.platform_output.ime.is_some())
+        };
+        frame(0.0, false, true, true, true);
+        assert_eq!(frame(0.1, false, true, true, false).1, true);
+        assert_eq!(frame(0.2, false, true, true, false), (vec![], true), "asks once");
+        assert_eq!(frame(0.3, false, false, true, false), (vec![], true), "a short gap is nothing");
+        assert_eq!(frame(0.4, false, true, true, true).0, Vec::<bool>::new());
+        frame(0.5, false, true, true, false);
+        assert_eq!(frame(1.0, true, true, true, false).0, vec![true], "a tap asks again");
+        frame(2.0, false, true, false, false);
+        assert_eq!(frame(3.0, false, true, true, false).0, vec![true], "back in the app");
+        frame(3.1, false, false, true, false);
+        assert_eq!(frame(3.5, false, false, true, false), (vec![false], false), "gone for good");
+        assert_eq!(frame(3.6, false, false, true, false), (vec![], false));
+    }
 }

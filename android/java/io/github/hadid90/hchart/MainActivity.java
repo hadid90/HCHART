@@ -13,6 +13,8 @@ import android.os.Bundle;
 import android.provider.MediaStore;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.inputmethod.InputMethodManager;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -170,6 +172,46 @@ public class MainActivity extends NativeActivity {
 
     void buzz() {
         runOnUiThread(() -> getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS));
+    }
+
+    private boolean typing;
+
+    /** Shows or puts away the keyboard. One that does not come up, or goes at once, is asked for again. */
+    void keyboard(boolean on) {
+        runOnUiThread(() -> {
+            typing = on;
+            View v = getWindow().getDecorView();
+            v.removeCallbacks(again);
+            if (on) {
+                showKeyboard();
+                v.postDelayed(again, 350);
+                v.postDelayed(again, 900);
+            } else {
+                getSystemService(InputMethodManager.class).hideSoftInputFromWindow(v.getWindowToken(), 0);
+            }
+        });
+    }
+
+    private final Runnable again = () -> {
+        if (typing && hasWindowFocus() && !keyboardUp()) {
+            showKeyboard();
+        }
+    };
+
+    private void showKeyboard() {
+        View v = getCurrentFocus();
+        if (v == null) {
+            v = getWindow().getDecorView();
+        }
+        getSystemService(InputMethodManager.class).showSoftInput(v, 0);
+    }
+
+    private boolean keyboardUp() {
+        if (Build.VERSION.SDK_INT < 30) {
+            return true; // Older versions do not tell.
+        }
+        WindowInsets i = getWindow().getDecorView().getRootWindowInsets();
+        return i != null && i.isVisible(WindowInsets.Type.ime());
     }
 
     /** Dark symbols in the status bar on a light theme, and the other way round. */

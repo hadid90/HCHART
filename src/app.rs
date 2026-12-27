@@ -2363,6 +2363,9 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.share(&before);
         self.toasts(ctx, free.bottom());
+        if cfg!(target_os = "android") {
+            touch::keyboard(ctx, platform::keyboard);
+        }
 
         if now >= self.next_save {
             self.next_save = now + 3.0;
