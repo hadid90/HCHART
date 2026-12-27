@@ -21,6 +21,13 @@ say() {
   words=$(grep -oE ' text="[^"]+"' "shots/$1.xml" | sed 's/^ text="//; s/"$//' | tr '\n' '|')
   echo "::notice title=$1::${words:-nothing, $(tr '\n' ' ' < shots/dump.txt)}"
 }
+# Remembers whether the keyboard is up.
+KEYS=""
+keys() {
+  sleep 1
+  KEYS="$KEYS $1=$(adb shell dumpsys input_method | grep -oE 'mInputShown=(true|false)' | head -1 | cut -d= -f2)"
+}
+back() { adb shell input keyevent KEYCODE_BACK; sleep "${1:-1}"; }
 # Taps something measured from the top, for a status bar of 63 pixels. Emulators differ in that.
 top() { tap "$1" $(($2 + DOWN)) "${3:-2}"; }
 tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
@@ -57,10 +64,29 @@ top 880 141 4       # add an asset, with the keyboard up
 adb shell input text "rate"
 sleep 5
 shot 1-search
-adb shell input keyevent KEYCODE_BACK
-sleep 1
-adb shell input keyevent KEYCODE_BACK
+keys opened
+back                # puts the keyboard away
+keys put-away
+top 400 275         # the field again
+keys tapped-again
+adb shell input keyevent KEYCODE_HOME
 sleep 2
+adb shell am start -n $APP/.MainActivity
+sleep 3
+keys back-in-app
+shot 1-keyboard
+back
+back
+adb shell am start -n $APP/.MainActivity
+sleep 2
+top 332 259         # new list
+keys new-list
+shot 1-name
+back
+back
+adb shell am start -n $APP/.MainActivity
+sleep 2
+echo "::notice title=keyboard::$KEYS"
 shot 1-lists-again
 top 400 682 8       # Ethereum
 shot 1-chart
@@ -188,4 +214,5 @@ adb logcat -d > shots/log.txt
 grep -E "FATAL|panicked|AndroidRuntime: |RustStdoutStderr|backtrace" shots/log.txt | head -40 || true
 grep -q "NOT RUNNING" shots/pid.txt && exit 1
 grep "first frame" shots/log.txt
+[ "$KEYS" = " opened=true put-away=false tapped-again=true back-in-app=true new-list=true" ] || { echo "::error::The keyboard does not come up:$KEYS"; exit 1; }
 grep -qi 'text="Crypto"' shots/widget.xml || { grep -iE "hchart|launcher" shots/log.txt | grep -E " [EW] " | tail -8 | cut -c1-300 | sed 's/^/::warning title=log::/'; echo "::error::The widget has no groups"; exit 1; }

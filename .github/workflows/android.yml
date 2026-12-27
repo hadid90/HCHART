@@ -74,7 +74,7 @@ jobs:
           python3 -m venv /tmp/v && /tmp/v/bin/pip -q install pillow
           /tmp/v/bin/python android/notes.py 6-widget 6-setup 6-widget-stocks 6-widget-types
       - if: always()
-        run: /tmp/v/bin/python android/notes.py 2-drawing 6-pin 6-setup-more 6-widget-dark
+        run: /tmp/v/bin/python android/notes.py 1-search 1-keyboard 1-name 1-lists-again
       - if: always()
         run: /tmp/v/bin/python android/notes.py 2-text-done 3-indicators 3-indicator 3-more
       - uses: actions/upload-artifact@v4
